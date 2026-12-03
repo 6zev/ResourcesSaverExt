@@ -292,12 +292,15 @@ Với Node đúng phiên bản (`.nvmrc` = v16) thì `yarn build` chạy bình t
 
 Workflow: [`.github/workflows/build-release.yml`](.github/workflows/build-release.yml)
 
+> Sản phẩm build **chỉ phân phối qua GitHub Release Assets** — workflow không dùng
+> `upload-artifact`, nên không có file rác tồn đọng trong tab Actions.
+
 ### Khi nào chạy
 
 | Sự kiện | Hành vi |
 |---|---|
-| Push tag `v*` (vd `v3.0.1`) | Build → validate → **tạo GitHub Release** kèm file `.zip` |
-| Push lên `master` / `main` | Chỉ build + validate, upload artifact để tải về |
+| Push tag `v*` (vd `v3.0.1`) | Build → validate → **tạo GitHub Release** kèm file `.zip` trong Assets |
+| Push lên `master` / `main` | Chỉ build + validate, ghi tóm tắt vào Summary (không release) |
 | Pull request | Build + validate (không release) — chặn merge nếu hỏng |
 | Chạy tay (workflow_dispatch) | Tuỳ chọn: tick "Tạo GitHub Release" và/hoặc nhập tag |
 
@@ -312,7 +315,8 @@ Workflow: [`.github/workflows/build-release.yml`](.github/workflows/build-releas
 git add -A
 git commit -m "release: v3.0.1"
 git tag v3.0.1
-git push origin master --tags
+git push origin master
+git push origin v3.0.1
 ```
 
 Sau khoảng 1 phút, vào tab **Releases** của repo sẽ thấy bản phát hành kèm
@@ -321,14 +325,15 @@ Sau khoảng 1 phút, vào tab **Releases** của repo sẽ thấy bản phát h
 
 ### Workflow làm gì
 
+Một job duy nhất (không truyền file qua artifact giữa các job):
+
 ```
 checkout → setup Node 20 → install deps
     → npm run build:ci        (không cần Parcel, xem mục 7)
     → đọc version từ manifest
     → node tools/validate-build.mjs    ← chặn release nếu hỏng
     → zip toàn bộ unpacked2x/
-    → upload artifact
-    → [nếu có tag] tạo GitHub Release + đính kèm zip
+    → [nếu có tag / chọn release] tạo GitHub Release + đính kèm zip
 ```
 
 ### Rào chắn chất lượng
