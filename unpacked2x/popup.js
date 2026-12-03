@@ -21,6 +21,11 @@ const els = {
   chkNoContent: document.getElementById('chk-nocontent'),
   chkBeautify: document.getElementById('chk-beautify'),
   chkSaveAs: document.getElementById('chk-saveas'),
+  chkKeepVersions: document.getElementById('chk-keepversions'),
+  chkSources: document.getElementById('chk-sources'),
+  record: document.getElementById('btn-record'),
+  urlFilter: document.getElementById('url-filter'),
+  filterCount: document.getElementById('filter-count'),
 };
 
 const OPTION_KEYS = {
@@ -28,11 +33,17 @@ const OPTION_KEYS = {
   nocontent: 'saver.opt.nocontent',
   beautify: 'saver.opt.beautify',
   saveas: 'saver.opt.saveas',
+  keepversions: 'saver.opt.keepversions',
+  sources: 'saver.opt.sources',
 };
 
 let allResources = [];
 let currentTab = null;
 let isDownloading = false;
+/** Chẩn đoán từ content.js (số shadow root, iframe…) — đưa vào capture report */
+let scanDiagnostics = null;
+/** File cần dò source map, do content.js gợi ý */
+let sourceMapTargets = [];
 
 /* ------------------------------------------------------------------ *
  * Tiện ích
@@ -109,6 +120,8 @@ async function initOptions() {
     bindPersistedCheckbox(els.chkNoContent, OPTION_KEYS.nocontent, false),
     bindPersistedCheckbox(els.chkBeautify, OPTION_KEYS.beautify, false),
     bindPersistedCheckbox(els.chkSaveAs, OPTION_KEYS.saveas, true),
+    bindPersistedCheckbox(els.chkKeepVersions, OPTION_KEYS.keepversions, false),
+    bindPersistedCheckbox(els.chkSources, OPTION_KEYS.sources, false),
   ]);
 }
 
@@ -173,9 +186,6 @@ function mergeResources(networkItems, domItems) {
 
 /** Tìm source map cho các file JS/CSS đã chọn */
 async function findSourceMaps(resources) {
-  const targets = resources.filter((r) => (r.type === 'js' || r.type === 'css') && r.ok);
-  if (!targets.length) return [];
-
   const SOURCE_MAP_RE =
     /(?:\/\/[@#][ \t]+sourceMappingURL[ \t]*=[ \t]*([^\s'"]+)[ \t]*$)|(?:\/\*[@#][ \t]+sourceMappingURL[ \t]*=[ \t]*([^*]+?)[ \t]*(?:\*\/))/m;
 
@@ -183,32 +193,78 @@ async function findSourceMaps(resources) {
   const maps = [];
   let nextId = resources.length;
 
-  await Promise.allSettled(
-    targets.slice(0, 60).map(async (file) => {
+  // Ưu tiên danh sách gợi ý từ content.js (đã lọc đúng script/link thật trong DOM),
+  // sau đó bổ sung các file JS/CSS bắt được qua webRequest.
+  const fromDom = sourceMapTargets.map((url) => ({ url, path: null }));
+  const fromNet = resources
+    .filter((r) => (r.type === 'js' || r.type === 'css') && r.ok)
+    .map((r) => ({ url: r.url, path: r.path }));
+
+  const seenTarget = new Set();
+  const targets = [...fromDom, ...fromNet].filter((t) => {
+    if (!t.url || seenTarget.has(t.url)) return false;
+    seenTarget.add(t.url);
+    return true;
+  });
+
+  if (!targets.length) return [];
+
+  // Giới hạn số lượng fetch song song để không làm nghẽn tab đang xem
+  const MAX_TARGETS = 120;
+  const CONCURRENCY = 8;
+  const queue = targets.slice(0, MAX_TARGETS);
+  let cursor = 0;
+
+  async function probe(file) {
+    try {
+      const res = await fetch(file.url, { credentials: 'omit' });
+      if (!res.ok) return;
+      // Chỉ đọc phần đầu file: sourceMappingURL luôn nằm ở cuối, nhưng với file
+      // rất lớn ta cắt bớt để tiết kiệm băng thông; 2MB là đủ cho hầu hết bundle.
+      const text = await res.text();
+      const tail = text.length > 2_000_000 ? text.slice(-2_000_000) : text;
+      const match = tail.match(SOURCE_MAP_RE);
+      if (!match) return;
+      const raw = match[1] || match[2];
+      if (!raw) return;
+
+      let mapUrl;
       try {
-        const res = await fetch(file.url, { credentials: 'omit' });
-        if (!res.ok) return;
-        const text = await res.text();
-        const match = text.match(SOURCE_MAP_RE);
-        if (!match) return;
-        const raw = match[1] || match[2];
-        if (!raw) return;
-        const mapUrl = new URL(raw.trim(), file.url).href;
-        if (known.has(mapUrl)) return;
-        known.add(mapUrl);
-        maps.push({
-          id: nextId++,
-          url: mapUrl,
-          filename: decodeURIComponent(mapUrl.split('/').pop().split(/[?#]/)[0] || 'unknown.map'),
-          path: file.path,
-          type: 'map',
-          statusCode: null,
-          capturedAt: Date.now(),
-          source: 'sourcemap',
-          ok: true,
-        });
+        mapUrl = new URL(raw.trim(), file.url).href;
       } catch {
-        /* bỏ qua */
+        return;
+      }
+      if (known.has(mapUrl)) return;
+      known.add(mapUrl);
+
+      let name = 'unknown.map';
+      try {
+        name = decodeURIComponent(mapUrl.split('/').pop().split(/[?#]/)[0] || 'unknown.map');
+      } catch {
+        name = mapUrl.split('/').pop().split(/[?#]/)[0] || 'unknown.map';
+      }
+
+      maps.push({
+        id: nextId++,
+        url: mapUrl,
+        filename: name,
+        path: file.path || new URL(file.url).pathname,
+        type: 'map',
+        statusCode: null,
+        capturedAt: Date.now(),
+        source: 'sourcemap',
+        ok: true,
+      });
+    } catch {
+      /* bỏ qua file không đọc được */
+    }
+  }
+
+  await Promise.all(
+    Array.from({ length: Math.min(CONCURRENCY, queue.length) }, async () => {
+      while (cursor < queue.length) {
+        const file = queue[cursor++];
+        await probe(file);
       }
     })
   );
@@ -246,13 +302,19 @@ async function scanCurrentPage({ scanDom = true } = {}) {
   ]);
 
   const netItems = captured?.resources || [];
-  const domItems = (domResult?.resources || []).filter((r) => r.url);
+  // content.js trả { resources, sourceMapTargets, diagnostics } — chấp nhận cả
+  // dạng mảng cũ để không vỡ nếu content script phiên bản cũ còn sót.
+  const domPayload = Array.isArray(domResult) ? { resources: domResult } : domResult || {};
+  const domItems = (domPayload.resources || []).filter((r) => r.url);
+  scanDiagnostics = domPayload.diagnostics || null;
+  sourceMapTargets = (domPayload.sourceMapTargets || []).filter(Boolean);
 
   allResources = mergeResources(netItems, domItems);
   render(allResources);
 
+  const shadowNote = scanDiagnostics?.hasShadowDom ? ' · có Shadow DOM' : '';
   setStatus(
-    `Capture ngầm: ${netItems.length} request · DOM: ${domItems.length} · Tổng: ${allResources.length} tài nguyên`
+    `Capture ngầm: ${netItems.length} request · DOM: ${domItems.length} · Tổng: ${allResources.length} tài nguyên${shadowNote}`
   );
 
   if (allResources.length) {
@@ -262,12 +324,128 @@ async function scanCurrentPage({ scanDom = true } = {}) {
       allResources = allResources.concat(maps);
       render(allResources);
     }
+    // Rebuild lại cây để màu file .map hiển thị đúng
+    render(allResources);
     setStatus(`Sẵn sàng: ${allResources.length} tài nguyên (gồm ${maps.length} source map)`);
   } else {
     els.tree.innerHTML =
       '<div class="placeholder">Chưa có tài nguyên nào.<br/>Hãy tải lại trang (F5) rồi mở lại popup — extension ghi nhận request ngầm ngay cả khi không mở DevTools.</div>';
   }
   updateCounter();
+}
+
+/* ------------------------------------------------------------------ *
+ * Ghi nhận (Start/Stop) + lọc URL
+ * ------------------------------------------------------------------ */
+
+let isRecording = true;
+
+function renderRecordingState() {
+  if (!els.record) return;
+  els.record.textContent = isRecording ? '⏺ Đang ghi' : '⏸ Tạm dừng';
+  els.record.classList.toggle('paused', !isRecording);
+  els.record.title = isRecording
+    ? 'Đang ghi nhận request. Bấm để tạm dừng.'
+    : 'Đã tạm dừng ghi. Bấm để tiếp tục.';
+}
+
+async function initRecording() {
+  try {
+    const res = await sendWithRetry({ action: 'saver:getRecording' });
+    if (res && typeof res.recording === 'boolean') isRecording = res.recording;
+  } catch {
+    /* giữ mặc định */
+  }
+  renderRecordingState();
+}
+
+async function toggleRecording() {
+  isRecording = !isRecording;
+  renderRecordingState();
+  await sendWithRetry({ action: 'saver:setRecording', value: isRecording });
+  setStatus(isRecording ? 'Đã bật ghi nhận request.' : 'Đã tạm dừng ghi nhận. Bộ đệm hiện có vẫn giữ.');
+}
+
+/**
+ * Lọc danh sách hiển thị theo ô nhập URL filter.
+ * Khác PR upstream #76: lọc ngay trên UI nên thấy được kết quả trước khi tải,
+ * và không đụng tới bộ đệm gốc.
+ */
+function applyUrlFilter() {
+  const raw = (els.urlFilter?.value || '').trim();
+  if (!raw) {
+    render(allResources);
+    if (els.filterCount) {
+      els.filterCount.textContent = '';
+      els.filterCount.classList.remove('is-filtering');
+    }
+    updateCounter();
+    return;
+  }
+
+  const parts = raw
+    .split('|')
+    .map((p) => p.trim())
+    .filter(Boolean);
+  const positive = parts.filter((p) => !p.startsWith('!'));
+  const negative = parts.filter((p) => p.startsWith('!')).map((p) => p.slice(1));
+
+  const match = (pattern, url) => {
+    const re = globToRegExp(pattern);
+    if (!re) return false;
+    if (re.test(url)) return true;
+    try {
+      const pathname = new URL(url).pathname;
+      return re.test(pathname) || re.test(pathname.replace(/^\//, ''));
+    } catch {
+      return false;
+    }
+  };
+
+  const filtered = allResources.filter((r) => {
+    const posOk = positive.length === 0 || positive.some((p) => match(p, r.url));
+    if (!posOk) return false;
+    return !negative.some((p) => match(p, r.url));
+  });
+
+  // Nếu bộ lọc không hợp lệ (không khớp gì) thì báo đỏ để người dùng biết
+  if (!filtered.length && positive.length) {
+    els.urlFilter.classList.add('is-error');
+  } else {
+    els.urlFilter.classList.remove('is-error');
+  }
+
+  render(filtered);
+  if (els.filterCount) {
+    els.filterCount.textContent = `${filtered.length}/${allResources.length}`;
+    els.filterCount.classList.toggle('is-filtering', true);
+  }
+  updateCounter();
+  if (filtered.length) {
+    setStatus(`Bộ lọc: ${filtered.length}/${allResources.length} tài nguyên khớp.`);
+  } else {
+    setStatus('Bộ lọc không khớp tài nguyên nào.');
+  }
+}
+
+/**
+ * Chuyển glob sang RegExp — PHẢI giống hệt background.js.
+ *
+ * `*` khớp cả '/' vì mẫu người dùng nhập (`*.js`) được áp lên URL đầy đủ;
+ * nếu dùng '[^/]*' thì mọi URL đều trượt và bộ lọc xoá sạch danh sách.
+ */
+function globToRegExp(pattern) {
+  const escaped = pattern
+    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    .replace(/\*\*/g, '\u0000')
+    .replace(/\*/g, '.*')
+    .replace(/\u0000/g, '.*')
+    .replace(/\?/g, '.');
+  try {
+    return new RegExp(`^${escaped}$`, 'i');
+  } catch {
+    return null;
+  }
 }
 
 /* ------------------------------------------------------------------ *
@@ -491,6 +669,15 @@ async function downloadFiles(files, hint) {
     type: r.type,
     capturedAt: r.capturedAt,
     pageUrl: currentTab?.url || '',
+    // Header đi kèm để capture report ghi lại đầy đủ
+    statusCode: r.statusCode ?? null,
+    source: r.source || 'dom',
+    requestHeaders: r.requestHeaders || null,
+    responseHeaders: r.responseHeaders || null,
+    mimeType: r.mimeType || null,
+    contentLength: r.contentLength ?? null,
+    ip: r.ip || null,
+    completedAt: r.completedAt || null,
   }));
 
   const res = await sendWithRetry({
@@ -501,6 +688,12 @@ async function downloadFiles(files, hint) {
     beautify: els.chkBeautify.checked,
     ignoreNoContent: els.chkNoContent.checked,
     saveAs: els.chkSaveAs.checked,
+    keepAllVersions: !!els.chkKeepVersions?.checked,
+    extractSources: !!els.chkSources?.checked,
+    // Đưa chẩn đoán quét DOM vào capture report
+    domScanned: list
+      .filter((r) => r.source === 'dom' || r.source === 'content')
+      .map((r) => ({ url: r.url, type: r.type })),
   });
 
   if (!res?.success) {
@@ -539,10 +732,32 @@ async function init() {
   document.getElementById('btn-css').onclick = () => toggleByType('css');
   document.getElementById('btn-js').onclick = () => toggleByType('js');
   document.getElementById('btn-font').onclick = () => toggleByType('font');
+  document.getElementById('btn-media').onclick = () => toggleByType('media');
   document.getElementById('btn-map').onclick = () => toggleByType('map');
   els.rescan.onclick = () => {
     sendWithRetry({ action: 'saver:clearTabResources', tabId: currentTab?.id }).then(() => scanCurrentPage());
   };
+
+  // Ghi nhận: nút bật/tắt
+  els.record.onclick = toggleRecording;
+  await initRecording();
+
+  // Lọc URL: debounce để không lọc lại liên tục khi đang gõ
+  if (els.urlFilter) {
+    let filterTimer = null;
+    els.urlFilter.addEventListener('input', () => {
+      clearTimeout(filterTimer);
+      filterTimer = setTimeout(() => {
+        applyUrlFilter();
+        // Nhớ bộ lọc cho lần mở popup sau
+        chrome.storage.local.set({ 'saver.opt.urlFilter': els.urlFilter.value });
+      }, 250);
+    });
+    const saved = await chrome.storage.local.get('saver.opt.urlFilter');
+    if (saved['saver.opt.urlFilter']) {
+      els.urlFilter.value = saved['saver.opt.urlFilter'];
+    }
+  }
 
   els.clear.onclick = async () => {
     if (!currentTab?.id) return;

@@ -3,9 +3,12 @@
  *
  * webRequest chỉ thấy những gì ĐÃ được tải. content.js tìm thêm:
  *   - ảnh/stylesheet/script trong DOM (kể cả srcset, lazy-load data-*)
- *   - background-image trong CSSOM (kể cả file CSS cross-origin đã đọc được)
+ *   - <audio>/<video> và <source> (issue upstream #54)
+ *   - <link rel=preload/prefetch/modulepreload> (tài nguyên chưa kịp tải)
+ *   - background-image trong CSSOM, @font-face, @import đệ quy (issue #46)
  *   - tài nguyên trong Performance API
  *   - sourceMappingURL của JS/CSS -> .map
+ *   - XUYÊN QUA IFRAME cùng origin và SHADOW DOM (kỹ thuật học từ SingleFile)
  *
  * Chạy ở mọi frame (allFrames: true). Trả về mảng resource cho background.
  */
@@ -15,16 +18,22 @@
 
   const IMG_EXT = ['jpg', 'jpeg', 'png', 'gif', 'svg', 'webp', 'avif', 'ico', 'bmp'];
   const FONT_EXT = ['woff', 'woff2', 'ttf', 'otf', 'eot'];
+  const MEDIA_EXT = ['mp4', 'webm', 'ogg', 'ogv', 'mov', 'm4v', 'mp3', 'wav', 'flac', 'm4a', 'aac'];
 
-  function absolute(url) {
+  /** Giới hạn đệ quy @import để tránh vòng lặp vô hạn (Site Loader dùng max depth 10) */
+  const MAX_IMPORT_DEPTH = 5;
+
+  function absolute(url, base) {
     // Một số thuộc tính trả về SVGAnimatedString
     if (url && typeof url === 'object' && typeof url.baseVal === 'string') url = url.baseVal;
     if (!url || typeof url !== 'string') return null;
     const trimmed = url.trim();
     if (!trimmed) return null;
-    if (/^(data:|blob:|javascript:|mailto:|tel:|about:|chrome|#)/i.test(trimmed)) return null;
+    // Bỏ qua scheme không tải được. Ghi chú: blob:/data: cần hook createObjectURL
+    // ở document_start mới lấy được — xem capture hooks (chưa bật mặc định).
+    if (/^(data:|javascript:|mailto:|tel:|about:|chrome|#)/i.test(trimmed)) return null;
     try {
-      return new URL(trimmed, document.baseURI).href;
+      return new URL(trimmed, base || document.baseURI).href;
     } catch {
       return null;
     }
@@ -34,7 +43,6 @@
   function extractCssUrls(value) {
     if (typeof value !== 'string' || !value.includes('url(')) return [];
     const found = [];
-    // Bắt url(...) với nội dung có thể được bao bởi ' " hoặc trần
     const re = /url\(\s*(?:(['"])((?:(?!\1).)*?)\1|([^)]*?))\s*\)/gi;
     let m;
     while ((m = re.exec(value)) !== null) {
@@ -61,21 +69,27 @@
     if (ext === 'css') return 'css';
     if (ext === 'js' || ext === 'mjs') return 'js';
     if (FONT_EXT.includes(ext)) return 'font';
+    if (MEDIA_EXT.includes(ext)) return 'media';
     if (ext === 'map') return 'map';
     if (ext === 'json') return 'json';
     if (ext === 'html' || ext === 'htm') return 'document';
 
     if (hint) {
       const h = String(hint).toLowerCase();
-      if (h.includes('img') || h.includes('image') || h === 'css' || h === 'js') {
-        return h === 'image' ? 'img' : h === 'script' ? 'js' : h === 'stylesheet' ? 'css' : h;
-      }
+      if (h === 'audio' || h === 'video' || h === 'media' || h === 'source') return 'media';
+      if (h.includes('img') || h.includes('image')) return 'img';
+      if (h === 'script' || h === 'js') return 'js';
+      if (h === 'stylesheet' || h === 'css') return 'css';
+      if (h === 'font') return 'font';
+      // <object data> / <embed src> / <iframe src> được add() với hint 'document'
+      if (h === 'document' || h === 'iframe' || h === 'frame' || h === 'object' || h === 'embed') return 'document';
+      if (h === 'track') return 'other';
     }
     return 'other';
   }
 
   function add(url, hint, extra) {
-    const abs = absolute(url);
+    const abs = absolute(url, extra?.base);
     if (!abs || seen.has(abs)) return;
     seen.add(abs);
 
@@ -85,7 +99,13 @@
     } catch {
       /* ignore */
     }
-    const filename = decodeURIComponent(path.substring(path.lastIndexOf('/') + 1)) || 'index.html';
+    let filename = '';
+    try {
+      filename = decodeURIComponent(path.substring(path.lastIndexOf('/') + 1));
+    } catch {
+      filename = path.substring(path.lastIndexOf('/') + 1);
+    }
+    if (!filename) filename = 'index.html';
 
     out.push({
       url: abs,
@@ -95,112 +115,200 @@
       origin: extra?.origin || 'content',
       // Dùng attribute kèm theo để ưu tiên tải sau (vd ảnh lazy đang ẩn)
       lazy: !!extra?.lazy,
+      fromFrame: extra?.fromFrame || null,
     });
   }
 
-  /* 1. Performance API — những gì đã thực sự được tải */
+  /* ------------------------------------------------------------------ *
+   * Duyệt một Document bất kỳ (kể cả document của iframe same-origin)
+   * ------------------------------------------------------------------ */
+
+  /** Thu thập mọi root cần quét: document + shadow root lồng nhau */
+  function collectRoots(root, acc = [], depth = 0) {
+    if (!root || depth > 8) return acc;
+    acc.push(root);
+    let all = [];
+    try {
+      all = root.querySelectorAll('*');
+    } catch {
+      return acc;
+    }
+    for (const el of all) {
+      if (el.shadowRoot) collectRoots(el.shadowRoot, acc, depth + 1);
+    }
+    return acc;
+  }
+
+  function scanRoot(root, ctx) {
+    const q = (sel) => {
+      try {
+        return Array.from(root.querySelectorAll(sel));
+      } catch {
+        return [];
+      }
+    };
+
+    /* --- 1. Thẻ có src/href/poster + thuộc tính lazy --- */
+    q('[src], [href], [poster], [data-src], [data-original], [data-lazy], [data-bg]').forEach((el) => {
+      ['src', 'href', 'poster', 'data-src', 'data-original', 'data-lazy', 'data-bg'].forEach((attr) => {
+        const v = el.getAttribute?.(attr);
+        if (v) add(v, el.tagName?.toLowerCase(), ctx);
+      });
+      // srcset: lấy cả 1x/2x/3x vì mỗi biến thể là một file khác nhau
+      if (el.srcset) {
+        el.srcset.split(',').forEach((entry) => add(entry.trim().split(/\s+/)[0], 'img', ctx));
+      }
+    });
+
+    /* --- 2. <picture>/<video>/<audio> với <source> --- */
+    q('source').forEach((el) => {
+      const tag = el.parentElement?.tagName?.toLowerCase();
+      const type = tag === 'audio' || tag === 'video' ? 'media' : 'img';
+      if (el.getAttribute('src')) add(el.getAttribute('src'), type, ctx);
+      if (el.srcset) el.srcset.split(',').forEach((e) => add(e.trim().split(/\s+/)[0], 'img', ctx));
+    });
+
+    /* --- 3. <audio>/<video> bản thân (issue #54) --- */
+    q('audio, video').forEach((el) => {
+      if (el.getAttribute('src')) add(el.getAttribute('src'), 'media', ctx);
+      const poster = el.getAttribute('poster');
+      if (poster) add(poster, 'img', ctx);
+      // track phụ đề
+      Array.from(el.querySelectorAll?.('track[src]') || []).forEach((t) =>
+        add(t.getAttribute('src'), 'other', ctx)
+      );
+    });
+
+    /* --- 4. <link> mọi quan hệ, gồm cả preload/prefetch chưa kịp tải --- */
+    q('link[href]').forEach((el) => {
+      add(el.href, el.getAttribute('rel') || 'css', ctx);
+    });
+
+    /* --- 5. <object>/<embed>/<iframe> (iframe same-origin xử lý riêng) --- */
+    q('object[data], embed[src]').forEach((el) => {
+      const v = el.getAttribute('data') || el.getAttribute('src');
+      if (v) add(v, 'document', ctx);
+    });
+
+    /* --- 6. style inline + computed background-image --- */
+    q('[style]').forEach((el) => {
+      extractCssUrls(el.getAttribute('style')).forEach((u) => add(u, 'img', { ...ctx, lazy: true }));
+    });
+
+    try {
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+      let node = walker.currentNode;
+      while (node) {
+        let bg = '';
+        try {
+          bg = window.getComputedStyle(node).getPropertyValue('background-image');
+        } catch {
+          /* ignore */
+        }
+        extractCssUrls(bg).forEach((u) => add(u, 'img', { ...ctx, lazy: true }));
+
+        if (node.attributes) {
+          for (const attr of Array.from(node.attributes)) {
+            if (attr.name.startsWith('data-') && /^https?:\/\//i.test(attr.value)) {
+              add(attr.value, 'other', { ...ctx, lazy: true });
+            }
+          }
+        }
+        node = walker.nextNode();
+      }
+    } catch {
+      /* ignore */
+    }
+
+    /* --- 7. CSSOM: @font-face, @import đệ quy, url() trong rule --- */
+    const walkStyle = (style) => {
+      if (!style) return;
+      ['backgroundImage', 'borderImageSource', 'listStyleImage', 'maskImage', 'webkitMaskImage', 'content'].forEach(
+        (prop) => {
+          extractCssUrls(style[prop]).forEach((u) => add(u, 'img', { ...ctx, lazy: true }));
+        }
+      );
+      // @font-face: src chứa danh sách url() kèm format() — chỉ lấy phần URL
+      extractCssUrls(style.src).forEach((u) => add(u, 'font', ctx));
+    };
+
+    const walkRules = (list, depth) => {
+      if (depth > MAX_IMPORT_DEPTH) return;
+      Array.from(list || []).forEach((rule) => {
+        if (rule.style) walkStyle(rule.style);
+        // @import: tài nguyên CSS lồng nhau
+        if (rule.href) add(rule.href, 'css', ctx);
+        // @media / @supports lồng nhau
+        if (rule.cssRules) walkRules(rule.cssRules, depth + 1);
+      });
+    };
+
+    try {
+      Array.from(root.styleSheets || []).forEach((sheet) => {
+        let rules;
+        try {
+          rules = sheet.cssRules; // cross-origin sẽ throw
+        } catch {
+          if (sheet.href) add(sheet.href, 'css', ctx);
+          return;
+        }
+        if (sheet.href) add(sheet.href, 'css', ctx);
+        walkRules(rules, 0);
+      });
+    } catch {
+      /* ignore */
+    }
+  }
+
+  /* ------------------------------------------------------------------ *
+   * Chạy quét
+   * ------------------------------------------------------------------ */
+
+  /* 1. Performance API — những gì đã thực sự được tải (mọi frame đã hợp nhất) */
   try {
     performance.getEntriesByType('resource').forEach((e) => add(e.name, e.initiatorType));
   } catch {
     /* ignore */
   }
 
-  /* 2. Quét DOM cơ bản */
+  /* 2. Quét document hiện tại + mọi shadow root bên trong */
+  collectRoots(document).forEach((root) => scanRoot(root, { origin: 'content' }));
+
+  /* 3. Iframe cùng origin: truy cập contentDocument để quét tiếp */
   try {
-    document.querySelectorAll('[src], [href], [poster], [data-src], [data-original], [data-lazy]').forEach((el) => {
-      ['src', 'href', 'poster', 'data-src', 'data-original', 'data-lazy'].forEach((attr) => {
-        const v = el.getAttribute?.(attr);
-        if (v) add(v, el.tagName?.toLowerCase());
-      });
-      if (el.srcset) {
-        el.srcset.split(',').forEach((entry) => add(entry.trim().split(/\s+/)[0], 'img'));
-      }
-    });
-
-    // Thẻ <source> trong <picture>/<video>
-    document.querySelectorAll('source[src], source[srcset]').forEach((el) => {
-      if (el.src) add(el.src, 'media');
-      if (el.srcset) el.srcset.split(',').forEach((e) => add(e.trim().split(/\s+/)[0], 'img'));
-    });
-
-    // Thẻ <link> với mọi quan hệ
-    document.querySelectorAll('link[href]').forEach((el) => {
-      add(el.href, el.getAttribute('rel') || 'css');
-    });
-  } catch {
-    /* ignore */
-  }
-
-  /* 3. TreeWalker — background-image inline và thuộc tính data-* chứa URL */
-  try {
-    const walker = document.createTreeWalker(document.documentElement, NodeFilter.SHOW_ELEMENT);
-    let node = walker.currentNode;
-    while (node) {
-      let bg = '';
+    Array.from(document.querySelectorAll('iframe[src], frame[src]')).forEach((fr) => {
+      if (fr.getAttribute('src')) add(fr.getAttribute('src'), 'document', { origin: 'content' });
+      let doc = null;
       try {
-        bg = window.getComputedStyle(node).getPropertyValue('background-image');
+        doc = fr.contentDocument; // null nếu cross-origin
       } catch {
-        /* ignore */
-      }
-      extractCssUrls(bg).forEach((u) => add(u, 'img', { lazy: true }));
-      if (node.attributes) {
-        for (const attr of Array.from(node.attributes)) {
-          if (attr.name.startsWith('data-') && /^https?:\/\//i.test(attr.value)) {
-            add(attr.value, 'other', { lazy: true });
-          }
-        }
-      }
-      node = walker.nextNode();
-    }
-  } catch {
-    /* ignore */
-  }
-
-  /* 4. CSSOM — @font-face, @import, url() trong rule (đọc xuyên file CSS đã load) */
-  try {
-    const walkStyle = (style) => {
-      if (!style) return;
-      ['backgroundImage', 'borderImageSource', 'listStyleImage', 'maskImage', 'webkitMaskImage', 'content'].forEach(
-        (prop) => {
-          extractCssUrls(style[prop]).forEach((u) => add(u, 'img', { lazy: true }));
-        }
-      );
-      // @font-face: src chứa danh sách url() kèm format() — chỉ lấy phần URL
-      extractCssUrls(style.src).forEach((u) => add(u, 'font'));
-    };
-
-    Array.from(document.styleSheets).forEach((sheet) => {
-      let rules;
-      try {
-        rules = sheet.cssRules; // cross-origin sẽ throw
-      } catch {
-        add(sheet.href, 'css');
         return;
       }
-      if (sheet.href) add(sheet.href, 'css');
-      const walkRules = (list) => {
-        Array.from(list || []).forEach((rule) => {
-          if (rule.style) walkStyle(rule.style);
-          if (rule.cssRules) walkRules(rule.cssRules);
-          if (rule.href) add(rule.href, 'css');
-        });
-      };
-      walkRules(rules);
+      if (!doc) return;
+      const frameUrl = (() => {
+        try {
+          return doc.location.href;
+        } catch {
+          return null;
+        }
+      })();
+      collectRoots(doc).forEach((root) => scanRoot(root, { origin: 'content', fromFrame: frameUrl }));
     });
   } catch {
     /* ignore */
   }
 
-  /* 5. Source maps — chỉ báo cho background biết URL, việc fetch do offscreen làm */
+  /* 4. Gợi ý source map — background/offscreen sẽ tự fetch để lấy nội dung */
   const SOURCE_MAP_RE =
     /(?:\/\/[@#][ \t]+sourceMappingURL[ \t]*=[ \t]*([^\s'"]+)[ \t]*$)|(?:\/\*[@#][ \t]+sourceMappingURL[ \t]*=[ \t]*([^*]+?)[ \t]*(?:\*\/))/m;
 
+  const sourceMapTargets = [];
   try {
-    document.querySelectorAll('script[src], link[rel="stylesheet"][href]').forEach((el) => {
-      const src = el.src || el.href;
-      if (src && /^https?:/i.test(src)) {
-        out.push({ hintSourceMapOf: absolute(src) });
-      }
+    collectRoots(document).forEach((root) => {
+      (root.querySelectorAll?.('script[src], link[rel="stylesheet"][href]') || []).forEach((el) => {
+        const src = el.src || el.href;
+        if (src && /^https?:/i.test(src)) sourceMapTargets.push(absolute(src));
+      });
     });
   } catch {
     /* ignore */
@@ -208,6 +316,15 @@
 
   window.__SAVER_SOURCE_MAP_RE__ = SOURCE_MAP_RE.source;
 
-  // Chỉ trả về entry có url thật (bỏ các entry chỉ mang hint nội bộ)
-  return out.filter((r) => r && r.url);
+  return {
+    resources: out.filter((r) => r.url),
+    // Danh sách file cần dò source map — popup sẽ fetch để tìm .map
+    sourceMapTargets: sourceMapTargets.filter(Boolean).slice(0, 200),
+    // Thông tin chẩn đoán để đưa vào capture report
+    diagnostics: {
+      roots: collectRoots(document).length,
+      iframes: document.querySelectorAll('iframe').length,
+      hasShadowDom: collectRoots(document).length > 1,
+    },
+  };
 })();

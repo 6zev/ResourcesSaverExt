@@ -68,6 +68,8 @@ const REQUIRED = [
   'icon.png',
   'lib/fflate.umd.js',
   'lib/naming.js',
+  'lib/capture-report.js',
+  'lib/sourcemap.js',
 ];
 let missingFiles = 0;
 for (const f of REQUIRED) {
@@ -151,6 +153,12 @@ check(
 );
 check('zip có file manifest', offscreen.includes('_download-manifest_'));
 check('zip có error log', offscreen.includes('error_'));
+check('zip có capture report .txt', offscreen.includes('capture_') && offscreen.includes('buildCaptureReport'));
+check('zip có capture report .csv', offscreen.includes('buildCaptureCsv'));
+check('có khử trùng URL (dedupeResources)', offscreen.includes('dedupeResources'));
+check('có retry khi tải lỗi', offscreen.includes('MAX_RETRIES') && offscreen.includes('isRetryable'));
+check('có tái tạo mã nguồn từ sourcemap', offscreen.includes('extractSourcesFromMap'));
+check('khử trùng đường dẫn nguồn giữa các map', offscreen.includes('usedSourcePaths'));
 
 /* ---------- 7. header capture ---------- */
 section('7. Bắt header');
@@ -160,6 +168,8 @@ check('có onHeadersReceived', background.includes('onHeadersReceived'));
 check('có headersToObject', background.includes('headersToObject'));
 check('dùng extraHeaders', background.includes('extraHeaders'));
 check('có API getResourceDetail', background.includes('saver:getResourceDetail'));
+check('có bật/tắt ghi nhận', background.includes('saver:setRecording'));
+check('có bộ lọc URL', background.includes('matchesFilter') && background.includes('saver:setUrlFilter'));
 
 /* ---------- kết quả ---------- */
 section('Kết quả');

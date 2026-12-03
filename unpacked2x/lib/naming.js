@@ -1,23 +1,25 @@
 /**
  * naming.js — quy ước đặt tên file DUY NHẤT cho toàn extension.
  *
- * QUY ƯỚC MỚI (v3):
+ * QUY ƯỚC HIỆN HÀNH (v3.1):
  *
  *   1) Tên file zip  : <host>_<timestamp>.zip
  *      vd: example.com_20261203-131500.zip
- *      Có tuỳ chọn thêm nhãn tự đặt: <host>_<nhãn>_<timestamp>.zip
  *
- *   2) File bên trong zip: giữ nguyên tên gốc, CHÈN timestamp ngay TRƯỚC phần mở rộng
- *      vd: app.js       -> app_20261203-131500.js
- *          style.min.css-> style.min_20261203-131500.css
- *          avatar (không đuôi) -> avatar_20261203-131500
+ *   2) Timestamp CHỈ nằm ở tên file zip. Tên file bên trong zip giữ NGUYÊN XI
+ *      như trên server:  app.js -> app.js,  style.min.css -> style.min.css
  *
- *   3) Nếu trong cùng một thư mục có nhiều file trùng tên gốc, thêm hậu tố thứ tự
- *      ngay sau timestamp:  app_20261203-131500.js, app_20261203-131500_2.js
+ *   3) Nếu nhiều tài nguyên khác nhau cùng đường dẫn, file thứ hai trở đi được
+ *      thêm hậu tố thứ tự:  app.js, app_2.js, app_3.js
  *
- *   4) File CSS/JS dùng chung 1 timestamp của CẢ LƯỢT TẢI (batch timestamp)
- *      để dễ nhận biết chúng thuộc cùng một lần lưu. Có thể bật chế độ
- *      "mỗi file một timestamp riêng" nếu muốn giữ đúng giờ tải từng file.
+ *   4) Hai file do extension tự sinh vẫn có timestamp để biết thuộc lượt tải nào:
+ *      _download-manifest_<ts>.json, error_<ts>.log, capture_<ts>.txt
+ *
+ * Ghi chú lịch sử: bản v3 đầu tiên từng chèn timestamp vào cả tên file bên trong
+ * zip (injectTimestamp). Cách đó đã bị bỏ theo yêu cầu người dùng. Hàm
+ * injectTimestamp() và createNameAllocator() vẫn được giữ lại trong file này
+ * để tái dùng nếu sau này cần, nhưng offscreen.js KHÔNG gọi chúng nữa —
+ * nó dùng createPlainAllocator() để giữ nguyên tên gốc.
  */
 
 const PAD = (n, len = 2) => String(n).padStart(len, '0');
@@ -73,9 +75,21 @@ export function withOrdinal(filename, ordinal) {
 
 /**
  * Làm sạch tên file / đoạn path để an toàn trên mọi hệ điều hành.
+ *
+ * Xử lý cả trường hợp percent-encoding (issue upstream #40: URL có %20, %2F
+ * khiến tên file bị lệch so với thực tế). Giải mã trước, rồi mới loại ký tự cấm.
  */
 export function sanitizeSegment(segment) {
-  return String(segment)
+  let s = String(segment);
+  // Giải mã percent-encoding nếu có; thất bại thì giữ nguyên bản gốc
+  if (s.includes('%')) {
+    try {
+      s = decodeURIComponent(s);
+    } catch {
+      /* giữ nguyên */
+    }
+  }
+  return s
     .replace(/[\u0000-\u001f<>:"|?*\\]/g, '')
     .replace(/^\.+$/, '')
     .replace(/\s+/g, ' ')
@@ -186,6 +200,103 @@ export function normalizeForPath(url) {
   } catch {
     return '/' + String(url).replace(/[?#].*$/, '');
   }
+}
+
+/**
+ * Khoá định danh cho một URL — dùng để khử trùng lặp.
+ *
+ * Vì sao cần: cùng một tài nguyên thường bị bắt nhiều lần (webRequest + content.js,
+ * hoặc trang tải lại). Nếu không gom, zip sẽ có nhiều bản sao giống hệt nhau
+ * (issue upstream #66: "Lots of duplicated files in zip").
+ *
+ * Quy tắc:
+ *   - Bỏ fragment (#hash) vì không ảnh hưởng nội dung tài nguyên
+ *   - Bỏ tham số tracking phổ biến (utm_*, fbclid, gclid…) — nhưng GIỮ các tham số
+ *     còn lại, vì nhiều site phục vụ nội dung khác nhau theo query (issue #20)
+ *   - Chuẩn hoá scheme/host về chữ thường
+ *   - Giữ nguyên path (phân biệt hoa/thường vì server có thể phân biệt)
+ *
+ * @param {string} url
+ * @param {boolean} [stripTracking=true]
+ * @returns {string} khoá định danh
+ */
+export function canonicalUrlKey(url, stripTracking = true) {
+  try {
+    const u = new URL(url);
+    u.hash = '';
+    if (stripTracking) {
+      const junk = /^(utm_|fbclid|gclid|dclid|msclkid|_ga|ref_?$|mc_|igshid|yclid)/i;
+      const keep = [];
+      for (const [k, v] of u.searchParams.entries()) {
+        if (!junk.test(k)) keep.push([k, v]);
+      }
+      // Sắp xếp để ?a=1&b=2 và ?b=2&a=1 coi là cùng một tài nguyên
+      keep.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+      const search = keep.map(([k, v]) => `${k}=${v}`).join('&');
+      u.search = search ? `?${search}` : '';
+    }
+    u.protocol = u.protocol.toLowerCase();
+    u.hostname = u.hostname.toLowerCase();
+    return u.href;
+  } catch {
+    // URL không hợp lệ (data:, blob:, webpack://) → dùng chuỗi thô đã bỏ fragment
+    return String(url).split('#')[0];
+  }
+}
+
+/**
+ * Khử trùng lặp danh sách tài nguyên theo URL canonical, giữ bản ghi "tốt nhất".
+ *
+ * "Tốt nhất" theo thứ tự ưu tiên:
+ *   1. Bản có statusCode thành công (2xx/3xx) hơn bản lỗi
+ *   2. Bản có nhiều thông tin hơn: responseHeaders > requestHeaders > type cụ thể
+ *   3. Bản được bắt sớm hơn (giữ nguyên lần xuất hiện đầu)
+ *
+ * @param {Array} list
+ * @param {object} [options]
+ * @param {boolean} [options.keepAllVersions=false] true = không gộp, giữ mọi bản
+ * @returns {{items: Array, duplicates: number}} danh sách đã gộp + số bản bị gộp
+ */
+export function dedupeResources(list = [], { keepAllVersions = false } = {}) {
+  if (keepAllVersions) return { items: list.slice(), duplicates: 0 };
+
+  const byKey = new Map();
+  let duplicates = 0;
+
+  const score = (r) => {
+    let s = 0;
+    const code = r?.statusCode;
+    if (code == null) s += 1;
+    else if (code >= 200 && code < 400) s += 3;
+    else s -= 1;
+    if (r?.responseHeaders) s += 2;
+    if (r?.requestHeaders) s += 1;
+    if (r?.mimeType) s += 1;
+    if (r?.type && r.type !== 'other') s += 1;
+    if (r?.contentLength != null) s += 1;
+    if (r?.ip) s += 1;
+    return s;
+  };
+
+  for (const item of list) {
+    if (!item?.url) continue;
+    const key = canonicalUrlKey(item.url);
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, item);
+      continue;
+    }
+    duplicates++;
+    // Thay bằng bản có điểm cao hơn, nhưng bù các trường còn thiếu từ bản cũ
+    const better = score(item) > score(existing) ? item : existing;
+    const worse = better === item ? existing : item;
+    for (const [k, v] of Object.entries(worse)) {
+      if (better[k] === undefined || better[k] === null) better[k] = v;
+    }
+    byKey.set(key, better);
+  }
+
+  return { items: Array.from(byKey.values()), duplicates };
 }
 
 /**

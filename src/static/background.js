@@ -25,6 +25,91 @@ const tabMeta = new Map();
 let currentRun = null;
 let creatingOffscreen = null;
 
+/**
+ * Trạng thái ghi (issue upstream #45 "Start & stop capturing").
+ *
+ * Mặc định BẬT để hành vi cũ giữ nguyên: nạp extension là ghi ngay.
+ * Người dùng có thể tắt để: (a) điều hướng qua trang khác mà vẫn giữ bộ đệm,
+ * (b) tiết kiệm RAM khi không cần, (c) tránh ghi nhận request rác.
+ */
+let recording = true;
+
+/**
+ * Bộ lọc URL (port từ PR upstream #76, có sửa lỗi lưu trữ).
+ *
+ * Cú pháp: nhiều mẫu phân tách bằng '|'; mẫu bắt đầu bằng '!' là loại trừ.
+ *   *.js|*.css|!*min.js
+ * Hỗ trợ glob cơ bản (*, ?, **) — tự cài đặt để không phải thêm dependency
+ * minimatch vào service worker (bundle size + quyền mạng).
+ */
+let urlFilter = '';
+
+function globToRegExp(pattern) {
+  // Chuyển glob sang regex.
+  //
+  // LƯU Ý: `*` phải khớp ĐƯỢC cả dấu '/'.
+  // Ban đầu tôi viết `*` -> '[^/]*' (kiểu glob shell), nhưng mẫu mà UI quảng cáo
+  // là `*.js|*.css` áp lên URL ĐẦY ĐỦ (https://a.com/x.js) — URL luôn có '/' sau
+  // host nên '[^/]*' khiến mọi mẫu trượt sạch, bộ lọc xoá hết tài nguyên.
+  // Dùng '.*' là đúng cho ngữ cảnh URL.
+  const escaped = pattern
+    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    .replace(/\*\*/g, '\u0000')
+    .replace(/\*/g, '.*')
+    .replace(/\u0000/g, '.*')
+    .replace(/\?/g, '.');
+  try {
+    return new RegExp(`^${escaped}$`, 'i');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Một URL có thoả bộ lọc hiện hành không?
+ * Bộ lọc rỗng = cho qua tất cả.
+ */
+function matchesFilter(url) {
+  const raw = (urlFilter || '').trim();
+  if (!raw) return true;
+  if (!url) return false;
+
+  const parts = raw
+    .split('|')
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (!parts.length) return true;
+
+  const positive = [];
+  const negative = [];
+  for (const p of parts) {
+    if (p.startsWith('!')) negative.push(p.slice(1));
+    else positive.push(p);
+  }
+
+  /**
+   * Một mẫu "khớp" nếu trúng URL đầy đủ, hoặc trúng pathname (có/không có '/' đầu).
+   * Phải thử cả pathname vì mẫu ngắn kiểu `*min.js` khi so với
+   * `https://a.com/app.min.js` sẽ khớp nhờ `.*`, nhưng mẫu `x.js` (không wildcard)
+   * chỉ khớp khi so với phần path.
+   */
+  const hit = (p) => {
+    const re = globToRegExp(p);
+    if (!re) return false;
+    if (re.test(url)) return true;
+    try {
+      const pathname = new URL(url).pathname;
+      return re.test(pathname) || re.test(pathname.replace(/^\//, ''));
+    } catch {
+      return false;
+    }
+  };
+
+  const positiveOk = positive.length === 0 || positive.some(hit);
+  if (!positiveOk) return false;
+  return !negative.some(hit);
+}
+
 /* ------------------------------------------------------------------ *
  * 1. CAPTURE NGẦM
  * ------------------------------------------------------------------ */
@@ -70,7 +155,9 @@ function headersToObject(headers = []) {
 
 function recordEntry(details) {
   const { tabId, url, type, method, statusCode, requestId, responseHeaders, ip, fromCache, timeStamp } = details;
+  if (!recording) return;
   if (tabId < 0 || method !== 'GET' || isIgnoredUrl(url)) return;
+  if (!matchesFilter(url)) return;
 
   const bucket = ensureBucket(tabId);
   if (bucket.entries.size >= MAX_ENTRIES_PER_TAB && !bucket.entries.has(url)) return;
@@ -81,10 +168,18 @@ function recordEntry(details) {
   // Giữ bản ghi mới nhất (status/headers có thể đổi sau redirect),
   // nhưng phải bảo toàn requestHeaders đã bắt ở onBeforeSendHeaders —
   // nếu không, bản ghi mới sẽ xoá mất dữ liệu đó.
+  //
+  // Về `type`: onBeforeSendHeaders/onHeadersReceived chạy TRƯỚC onCompleted và có
+  // thể đã tạo entry với type 'other'. Nếu chỉ dùng `existing?.type ||` thì giá trị
+  // 'other' đó thắng vĩnh viễn, khiến script/style bị phân loại sai. Vì vậy chỉ giữ
+  // type cũ khi nó ĐÃ CỤ THỂ (khác 'other').
+  const incomingType = normalizeType(type);
+  const keptType = existing?.type && existing.type !== 'other' ? existing.type : incomingType;
+
   bucket.entries.set(url, {
     ...(existing || {}),
     url,
-    type: existing?.type || normalizeType(type),
+    type: keptType,
     statusCode: statusCode ?? existing?.statusCode ?? null,
     requestId: requestId || existing?.requestId || null,
     capturedAt: Date.now(),
@@ -145,9 +240,11 @@ chrome.webRequest.onBeforeSendHeaders.addListener(
   (details) => {
     try {
       const { tabId, url, method, requestHeaders } = details;
+      if (!recording) return;
       if (tabId < 0 || method !== 'GET' || isIgnoredUrl(url)) return;
+      if (!matchesFilter(url)) return;
       const bucket = ensureBucket(tabId);
-      const existing = bucket.entries.get(url) || { url, type: 'other', source: 'webRequest' };
+      const existing = bucket.entries.get(url) || { url, type: normalizeType(details.type), source: 'webRequest' };
       existing.requestHeaders = headersToObject(requestHeaders);
       existing.capturedAt = existing.capturedAt || Date.now();
       bucket.entries.set(url, existing);
@@ -167,9 +264,11 @@ chrome.webRequest.onHeadersReceived.addListener(
   (details) => {
     try {
       const { tabId, url, method, statusCode, responseHeaders } = details;
+      if (!recording) return;
       if (tabId < 0 || method !== 'GET' || isIgnoredUrl(url)) return;
+      if (!matchesFilter(url)) return;
       const bucket = ensureBucket(tabId);
-      const existing = bucket.entries.get(url) || { url, type: 'other', source: 'webRequest' };
+      const existing = bucket.entries.get(url) || { url, type: normalizeType(details.type), source: 'webRequest' };
       const headers = headersToObject(responseHeaders);
       existing.responseHeaders = { ...(existing.responseHeaders || {}), ...headers };
       existing.mimeType = headers['content-type'] || existing.mimeType || null;
@@ -187,7 +286,9 @@ chrome.webRequest.onHeadersReceived.addListener(
 chrome.webRequest.onErrorOccurred.addListener(
   (details) => {
     const { tabId, url, method, error } = details;
+    if (!recording) return;
     if (tabId < 0 || method !== 'GET' || isIgnoredUrl(url)) return;
+    if (!matchesFilter(url)) return;
     const bucket = ensureBucket(tabId);
     const existing = bucket.entries.get(url);
     bucket.entries.set(url, {
@@ -378,6 +479,53 @@ const handlers = {
     }
 
     return { success: true, detail };
+  },
+
+  /** Bật/tắt ghi nhận (issue #45). Tắt ghi thì bộ đệm hiện có vẫn giữ nguyên. */
+  'saver:setRecording': async ({ value }) => {
+    recording = !!value;
+    broadcast({ action: 'saver:recordingChanged', recording });
+    return { success: true, recording };
+  },
+
+  'saver:getRecording': async () => ({ success: true, recording }),
+
+  /**
+   * Đặt bộ lọc URL (port PR upstream #76).
+   * Cú pháp: '*.js|*.css|!*min.js' — '|' phân tách, '!' là loại trừ.
+   * Bộ lọc áp ngay từ lúc ghi, nên request không khớp sẽ không vào bộ đệm.
+   */
+  'saver:setUrlFilter': async ({ filter }) => {
+    urlFilter = String(filter || '');
+    return { success: true, filter: urlFilter };
+  },
+
+  'saver:getUrlFilter': async () => ({ success: true, filter: urlFilter }),
+
+  /** Kiểm tra một URL có thoả bộ lọc hiện hành không (dùng cho preview ở popup) */
+  'saver:testUrlFilter': async ({ url, filter }) => {
+    const saved = urlFilter;
+    if (typeof filter === 'string') urlFilter = filter;
+    const result = matchesFilter(url);
+    urlFilter = saved;
+    return { success: true, matches: result };
+  },
+
+  /** Áp bộ lọc lên toàn bộ bộ đệm hiện có, trả về danh sách URL không khớp */
+  'saver:filterTabResources': async ({ tabId, filter }) => {
+    const saved = urlFilter;
+    if (typeof filter === 'string') urlFilter = filter;
+    const bucket = tabResources.get(tabId);
+    const kept = [];
+    const dropped = [];
+    if (bucket) {
+      for (const [url, entry] of bucket.entries) {
+        if (matchesFilter(url)) kept.push(entry);
+        else dropped.push(url);
+      }
+    }
+    urlFilter = saved;
+    return { success: true, kept, dropped };
   },
 
   /** Xoá bộ đệm capture của 1 tab (nút Reset) */

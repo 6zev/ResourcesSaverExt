@@ -23,7 +23,23 @@ import {
   sanitizeSegment,
   withOrdinal,
   hostLabel,
+  dedupeResources,
 } from './lib/naming.js';
+
+import { buildCaptureReport, buildCaptureCsv } from './lib/capture-report.js';
+import { fetchAndExtractSources, extractSourcesFromMap } from './lib/sourcemap.js';
+
+/** Phiên bản extension, đọc 1 lần từ manifest để nhét vào report */
+let cachedVersion = '';
+function extensionVersion() {
+  if (cachedVersion) return cachedVersion;
+  try {
+    cachedVersion = chrome.runtime.getManifest().version || '';
+  } catch {
+    cachedVersion = '';
+  }
+  return cachedVersion;
+}
 
 /**
  * Cấp phát tên file KHÔNG kèm timestamp — dùng khi người dùng tắt tuỳ chọn.
@@ -47,8 +63,17 @@ function createPlainAllocator() {
   };
 }
 
-const MAX_CONCURRENT = 6;
-const PER_FILE_TIMEOUT_MS = 60000;
+/**
+ * Số luồng tải song song. 8 là điểm cân bằng tốt:
+ * đủ nhanh cho trang vài nghìn file, mà không làm nghẽn kết nối
+ * hay khiến server chặn (issue upstream #47 từng crash vì zip in-memory,
+ * nhưng giới hạn thật nằm ở RAM chứ không phải số luồng — ta ghi OPFS nên thoải mái).
+ */
+const MAX_CONCURRENT = 8;
+const PER_FILE_TIMEOUT_MS = 45000;
+/** Số lần thử lại khi tải lỗi tạm thời (mạng chập, 429, 5xx) */
+const MAX_RETRIES = 2;
+const RETRY_DELAY_MS = 600;
 
 let running = false;
 
@@ -74,8 +99,20 @@ async function fetchWithTimeout(url, options, timeoutMs) {
 
 /**
  * Tải một tài nguyên và trả về Uint8Array + metadata đã bổ sung.
+ *
+ * Có thử lại với backoff cho lỗi TẠM THỜI (mạng chập, 429, 5xx, timeout).
+ * Không thử lại với lỗi vĩnh viễn (404, 403, 401…) vì chỉ tốn thời gian.
  */
-async function downloadOne(file, timeoutMs) {
+const RETRYABLE_STATUS = new Set([408, 425, 429, 500, 502, 503, 504, 522, 524]);
+
+function isRetryable(err) {
+  if (err?.name === 'AbortError') return true; // timeout
+  if (typeof err?.status === 'number') return RETRYABLE_STATUS.has(err.status);
+  // Lỗi mạng (TypeError: Failed to fetch) cũng đáng thử lại
+  return /network|failed to fetch|load failed/i.test(String(err?.message || ''));
+}
+
+async function attemptFetch(file, timeoutMs) {
   const res = await fetchWithTimeout(
     file.url,
     { credentials: 'include', redirect: 'follow', cache: 'force-cache' },
@@ -99,7 +136,24 @@ async function downloadOne(file, timeoutMs) {
     if (ext) filename = `${filename || 'file'}.${ext}`;
   }
 
-  return { bytes: buf, filename, contentType, status: res.status };
+  return { bytes: buf, filename, contentType, status: res.status, retries: 0 };
+}
+
+async function downloadOne(file, timeoutMs) {
+  let lastErr;
+  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+    try {
+      const result = await attemptFetch(file, timeoutMs);
+      result.retries = attempt;
+      return result;
+    } catch (err) {
+      lastErr = err;
+      if (attempt === MAX_RETRIES || !isRetryable(err)) throw err;
+      // Backoff tuyến tính nhẹ, tránh dồn dập vào server
+      await new Promise((r) => setTimeout(r, RETRY_DELAY_MS * (attempt + 1)));
+    }
+  }
+  throw lastErr;
 }
 
 /**
@@ -274,7 +328,14 @@ async function handleBackgroundDownload(runId) {
     const payload = storage?.payload;
     if (!payload?.files?.length) throw new Error('Hàng đợi rỗng — không có gì để tải.');
 
-    const { files, zipName, keepStructure, beautify, ignoreNoContent, saveAs, batchTimestamp: givenStamp, queuedAt } = payload;
+    const { files: rawFiles, zipName, keepStructure, beautify, ignoreNoContent, saveAs, batchTimestamp: givenStamp, queuedAt, domScanned, keepAllVersions = false, extractSources = false } = payload;
+    if (!rawFiles?.length) throw new Error('Hàng đợi rỗng — không có gì để tải.');
+
+    // Khử trùng theo URL canonical (issue upstream #66: zip đầy file trùng lặp).
+    // Mặc định gộp; đặt keepAllVersions=true nếu muốn giữ mọi phiên bản (?v=1, ?v=2…).
+    const { items: files, duplicates } = dedupeResources(rawFiles, { keepAllVersions });
+    if (duplicates) console.log(`[SAVER] đã gộp ${duplicates} bản ghi trùng URL`);
+
     const batchTimestamp = givenStamp || buildTimestamp(queuedAt || Date.now());
 
     // QUY ƯỚC v3.1: timestamp CHỈ nằm ở tên file zip.
@@ -297,8 +358,11 @@ async function handleBackgroundDownload(runId) {
 
     const results = new Array(total).fill(null);
     const errors = [];
+    /** Những file bị bỏ qua kèm lý do (rỗng, quá lớn, lỗi) — phục vụ capture report */
+    const skipped = [];
     let cursor = 0;
     let finishedCount = 0;
+    const runStartedAt = Date.now();
 
     async function writeToOpfs(dirPath, name, bytes) {
       let dir = tempDir;
@@ -319,13 +383,13 @@ async function handleBackgroundDownload(runId) {
     async function resolveContent(file) {
       if (typeof file.inline === 'string' && file.inline.length && !file.inlineEncoding) {
         const bytes = new TextEncoder().encode(file.inline);
-        return { bytes, filename: file.filename, contentType: '', status: 200 };
+        return { bytes, filename: file.filename, contentType: '', status: 200, fromMemory: true };
       }
       if (typeof file.inline === 'string' && file.inlineEncoding === 'base64') {
         const bin = atob(file.inline);
         const bytes = new Uint8Array(bin.length);
         for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-        return { bytes, filename: file.filename, contentType: '', status: 200 };
+        return { bytes, filename: file.filename, contentType: '', status: 200, fromMemory: true };
       }
       return downloadOne(file, PER_FILE_TIMEOUT_MS);
     }
@@ -338,10 +402,15 @@ async function handleBackgroundDownload(runId) {
           const dl = await resolveContent(file);
 
           if (ignoreNoContent && dl.bytes.length === 0) {
+            skipped.push({ url: file.url, reason: 'File rỗng (0 byte) và đã bật "Bỏ qua file rỗng"' });
             results[index] = { status: 'no-content', url: file.url };
             continue;
           }
           if (dl.bytes.length > MAX_BYTES_PER_FILE) {
+            skipped.push({
+              url: file.url,
+              reason: `Quá lớn: ${(dl.bytes.length / 1024 / 1024).toFixed(1)} MB (giới hạn ${MAX_BYTES_PER_FILE / 1024 / 1024} MB)`,
+            });
             results[index] = { status: 'too-large', url: file.url, bytes: dl.bytes.length };
             continue;
           }
@@ -381,11 +450,21 @@ async function handleBackgroundDownload(runId) {
             bytes: dl.bytes.length,
             mime: dl.contentType,
             handle,
+            source: file.source || 'webRequest',
+            statusCode: file.statusCode ?? null,
+            type: file.type || null,
+            fromMemory: !!dl.fromMemory,
+            retries: dl.retries || 0,
+            requestHeaders: file.requestHeaders || null,
+            responseHeaders: file.responseHeaders || null,
+            ip: file.ip || null,
+            capturedAt: file.capturedAt || null,
           };
         } catch (err) {
+          const reason = err?.name === 'AbortError' ? `Timeout sau ${PER_FILE_TIMEOUT_MS / 1000}s` : String(err?.message || err);
           errors.push({
             url: file.url,
-            reason: err?.name === 'AbortError' ? 'Timeout' : String(err?.message || err),
+            reason,
             at: new Date().toISOString(),
           });
           results[index] = { status: 'error', url: file.url };
@@ -439,7 +518,7 @@ async function handleBackgroundDownload(runId) {
     // Ghi kèm manifest để biết zip này sinh lúc nào, từ trang nào
     const manifestText = JSON.stringify(
       {
-        generator: 'Save All Resources v3.0.0',
+        generator: `Save All Resources v${extensionVersion()}`,
         capturedAt: batchTimestamp,
         pageUrl: files[0]?.pageUrl || '',
         keepStructure: !!keepStructure,
@@ -473,6 +552,73 @@ async function handleBackgroundDownload(runId) {
       await writeChain;
     }
 
+    /* ---------------- Tái tạo mã nguồn gốc từ sourcemap ---------------- *
+     * Đây là điểm khác biệt so với upstream: file .map theo chuẩn v3 thường
+     * nhúng sẵn sourcesContent — toàn bộ mã nguồn .ts/.tsx gốc. Ta ghi ra
+     * cây thư mục như tác giả viết, thứ mà bản cũ không làm được.
+     */
+    const sourceStats = { maps: 0, files: 0, skipped: 0, failed: 0, bytes: 0 };
+
+    if (extractSources) {
+      const mapItems = okItems.filter((it) => /\.map$/i.test(it.path || ''));
+      if (mapItems.length) {
+        report(runId, `Tái tạo mã nguồn từ ${mapItems.length} sourcemap…`, okItems.length, okItems.length);
+
+        // Tập đường dẫn đã dùng trong zip, gồm cả entry bundle chính. Phải ở ngoài
+        // vòng lặp map: nếu hai bundle khác nhau cùng thư mục và cùng có map, mỗi map
+        // sẽ sinh ra cùng cây `_sources/...` → fflate ghi đè im lặng, mất file.
+        const usedSourcePaths = new Set(okItems.map((it) => it.path));
+        let ordinal = 0;
+
+        for (const mapItem of mapItems) {
+          try {
+            const mapFile = await mapItem.handle.getFile();
+            const text = await mapFile.text();
+
+            let map;
+            try {
+              map = JSON.parse(text);
+            } catch {
+              // Một số server bọc map trong `)]}'` để chống JSON hijacking
+              map = JSON.parse(text.replace(/^[^\{\[]*/, ''));
+            }
+
+            const extracted = extractSourcesFromMap(map, mapItem.url, mapItem.path, sanitizeSegment);
+
+            // Cộng số liệu TRƯỚC khi rẽ nhánh, nếu không map không có sourcesContent
+            // sẽ bị đếm nhầm là "bỏ qua 0".
+            sourceStats.maps++;
+            sourceStats.skipped += extracted.skipped;
+
+            for (const src of extracted.files) {
+              // Khử trùng đường dẫn nguồn trên toàn lượt tải
+              let finalPath = src.path;
+              if (usedSourcePaths.has(finalPath)) {
+                ordinal++;
+                const dot = finalPath.lastIndexOf('.');
+                finalPath =
+                  dot > 0
+                    ? `${finalPath.slice(0, dot)}_${ordinal}${finalPath.slice(dot)}`
+                    : `${finalPath}_${ordinal}`;
+              }
+              usedSourcePaths.add(finalPath);
+
+              const entry = new ZipPassThrough(finalPath);
+              zip.add(entry);
+              const bytes = new TextEncoder().encode(src.content);
+              entry.push(bytes, true);
+              await writeChain;
+              sourceStats.files++;
+              sourceStats.bytes += bytes.length;
+            }
+          } catch (err) {
+            sourceStats.failed++;
+            console.warn('[SAVER] tái tạo nguồn lỗi:', mapItem.url, err?.message);
+          }
+        }
+      }
+    }
+
     if (errors.length) {
       const logLines = [
         `===== SAVE ALL RESOURCES — ERROR LOG =====`,
@@ -490,6 +636,71 @@ async function handleBackgroundDownload(runId) {
       logEntry.push(logBytes, true);
       await writeChain;
     }
+
+    /* ---------------- capture_<ts>.txt: báo cáo chi tiết lượt capture ---------------- */
+    // Gộp thông tin từ hàng đợi (header, status, nguồn) với kết quả đóng gói
+    const packedByUrl = new Map(okItems.map((it) => [it.url, it]));
+    const skippedByUrl = new Map(skipped.map((s) => [s.url, s]));
+    const errorByUrl = new Map(errors.map((e) => [e.url, e]));
+
+    const requestedDetail = files.map((f) => {
+      const packed = packedByUrl.get(f.url);
+      const skip = skippedByUrl.get(f.url);
+      const err = errorByUrl.get(f.url);
+      return {
+        url: f.url,
+        type: f.type,
+        source: f.source || 'webRequest',
+        statusCode: f.statusCode ?? null,
+        mimeType: f.mimeType || (packed ? packed.mime : null),
+        contentLength: f.contentLength ?? null,
+        ip: f.ip || null,
+        path: packed ? packed.path : f.path || null,
+        capturedAt: f.capturedAt || null,
+        completedAt: f.completedAt || null,
+        requestHeaders: f.requestHeaders || null,
+        responseHeaders: f.responseHeaders || null,
+        result: packed ? 'OK' : err ? 'LỖI' : skip ? 'BỎ QUA' : 'KHÔNG RÕ',
+        resultNote: err ? err.reason : skip ? skip.reason : packed?.fromMemory ? 'lấy từ bộ nhớ panel' : '',
+      };
+    });
+
+    const captureText = buildCaptureReport({
+      requested: requestedDetail,
+      packed: okItems.map((it) => ({
+        path: it.path,
+        url: it.url,
+        bytes: it.bytes,
+        type: it.type,
+        statusCode: it.statusCode,
+        source: it.source,
+        fromMemory: it.fromMemory,
+      })),
+      skipped,
+      errors,
+      domResources: domScanned || [],
+      options: { keepStructure, beautify, ignoreNoContent, saveAs, extractSources },
+      sourceStats,
+      zipName: finalZipName,
+      batchTimestamp,
+      pageUrl: files[0]?.pageUrl || '',
+      extensionVersion: extensionVersion(),
+      startedAt: runStartedAt,
+      finishedAt: Date.now(),
+      concurrency: MAX_CONCURRENT,
+    });
+    const captureBytes = new TextEncoder().encode(captureText);
+    const captureEntry = new ZipPassThrough(`capture_${batchTimestamp}.txt`);
+    zip.add(captureEntry);
+    captureEntry.push(captureBytes, true);
+    await writeChain;
+
+    // Bản CSV để mở bằng Excel — tiện lọc/thống kê hàng nghìn dòng
+    const csvBytes = new TextEncoder().encode(buildCaptureCsv(requestedDetail));
+    const csvEntry = new ZipPassThrough(`capture_${batchTimestamp}.csv`);
+    zip.add(csvEntry);
+    csvEntry.push(csvBytes, true);
+    await writeChain;
 
     zip.end();
     await zipDonePromise;

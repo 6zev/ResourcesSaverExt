@@ -25,8 +25,21 @@
         <button class="chip" id="btn-css">CSS</button>
         <button class="chip" id="btn-js">JS</button>
         <button class="chip" id="btn-font">Font</button>
+        <button class="chip" id="btn-media">Media</button>
         <button class="chip chip-danger" id="btn-map">.MAP</button>
+        <span class="divider"></span>
+        <button class="chip chip-rec" id="btn-record" title="Bật/tắt ghi nhận request">⏺ Đang ghi</button>
         <button class="chip" id="btn-rescan" title="Quét lại tab hiện tại">↻</button>
+      </section>
+
+      <section class="saver-filter">
+        <input
+          type="text"
+          id="url-filter"
+          placeholder="Lọc URL: *.js|*.css|!*min.js  (dùng | phân tách, ! để loại trừ)"
+          spellcheck="false"
+        />
+        <span class="filter-count" id="filter-count"></span>
       </section>
 
       <section class="saver-body">
@@ -40,6 +53,10 @@
         <label class="opt"><input type="checkbox" id="chk-nocontent" /> Bỏ qua file rỗng (0 byte)</label>
         <label class="opt"><input type="checkbox" id="chk-beautify" /> Làm đẹp HTML/CSS/JS/JSON</label>
         <label class="opt"><input type="checkbox" id="chk-saveas" checked /> Hỏi nơi lưu (Save as)</label>
+        <label class="opt"><input type="checkbox" id="chk-keepversions" /> Giữ mọi phiên bản (?v=1, ?v=2…)</label>
+        <label class="opt" title="Đọc sourcesContent trong file .map để ghi ra mã nguồn .ts/.tsx gốc">
+          <input type="checkbox" id="chk-sources" /> Tái tạo mã nguồn gốc từ sourcemap
+        </label>
       </section>
 
       <footer class="saver-footer">

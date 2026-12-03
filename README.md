@@ -12,6 +12,11 @@ Bản v3 khác biệt hoàn toàn so với v2:
 | Tên file | giữ nguyên tên gốc | **tên file zip có timestamp**, tên file bên trong giữ nguyên |
 | Giao diện | chỉ trong tab DevTools | **popup cây thư mục** + panel DevTools (tuỳ chọn) |
 | Header | — | **bắt request + response headers** (`Cookie`, `Authorization`, `Content-Type`, `Content-Length`…) |
+| Báo cáo | không có | **`capture_*.txt` + `capture_*.csv`** liệt kê mọi request, header, lý do file thiếu |
+| Sourcemap | không có | **tái tạo mã nguồn `.ts/.tsx` gốc** từ `sourcesContent` |
+| Lọc & ghi | không có | **lọc URL glob** (`*.js|!*min.js`), **tạm dừng ghi**, chọn từng file trên cây |
+| Khử trùng | trùng lặp nhiều bản | **gộp theo URL canonical**, giữ bản ghi đầy đủ thông tin nhất |
+| Tải lại | không có | **thử lại 2 lần** với backoff cho lỗi tạm thời (429/5xx/timeout) |
 
 ---
 
@@ -121,7 +126,85 @@ Ví dụ `/img/logo` trả `image/png` sẽ thành `logo.png`.
 
 ---
 
-## 4. Bắt header (mới trong v3)
+## 4. File báo cáo trong zip (mới trong v3.1)
+
+Mỗi file zip chứa thêm **bốn file do extension tự sinh**, để bạn biết chính xác nó đã làm gì:
+
+| File | Nội dung |
+|---|---|
+| `capture_<ts>.txt` | Báo cáo đầy đủ: trang nào, chạy bao lâu, tuỳ chọn, tổng kết, **danh sách mọi request kèm request/response headers**, lý do từng file bị bỏ qua, và một khối JSON máy đọc được ở cuối |
+| `capture_<ts>.csv` | Bảng gọn (STT, URL, Type, Status, MIME, Size, Path) — mở bằng Excel/Sheets để lọc, sắp xếp, thống kê |
+| `_download-manifest_<ts>.json` | Metadata lượt tải dạng máy đọc |
+| `error_<ts>.log` | Chỉ xuất hiện khi có file tải lỗi |
+
+Ví dụ trích từ `capture_*.txt`:
+
+```
+Trang được lưu   : https://example.com/dashboard
+Thời gian chạy   : 12.34 giây
+Luồng tải song song: 8
+
+Tổng kết:
+  Yêu cầu tải          : 128
+  Đóng gói thành công  : 121
+  Bị bỏ qua            : 2
+  Tải thất bại         : 5
+  Nguồn tái tạo        : 37 file từ 3 sourcemap
+
+[1] https://example.com/app.js
+    Loại tài nguyên : js
+    Nguồn capture   : webRequest
+    HTTP status     : 200
+    Content-Type    : application/javascript
+    Request headers:
+        user-agent: Mozilla/5.0 …
+        cookie: sess…78 (93 ký tự)        ← giá trị nhạy cảm được che
+    Response headers:
+        cache-control: public, max-age=31536000
+```
+
+> **Quyền riêng tư:** giá trị của `Cookie`, `Set-Cookie`, `Authorization`,
+> `Proxy-Authorization` **luôn bị che** khi ghi vào báo cáo (chỉ giữ 4 ký tự đầu,
+> 2 ký tự cuối và tổng độ dài). Các header khác giữ nguyên.
+
+---
+
+## 5. Tái tạo mã nguồn gốc từ sourcemap (mới trong v3.1)
+
+Đây là thứ bản gốc không làm được. Bật tuỳ chọn **"Tái tạo mã nguồn gốc từ sourcemap"**,
+extension sẽ đọc `sourcesContent` trong file `.map` và ghi ra **toàn bộ mã nguồn gốc**
+mà tác giả website đã viết:
+
+```
+example.com_20261203-131500.zip
+└── assets/js/
+    ├── app.min.js
+    ├── app.min.js.map
+    └── _sources/                    ← mã nguồn gốc tái tạo
+        └── src/
+            ├── App.tsx
+            ├── components/Button.tsx
+            └── utils/helper.ts
+```
+
+Chuẩn hoá đường dẫn được xử lý cho mọi bundler thực tế:
+
+| Nguồn trong `.map` | Ghi ra tại |
+|---|---|
+| `webpack://myapp/./src/Button.tsx` | `_sources/src/Button.tsx` |
+| `ng://MyModule/src/app.ts` | `_sources/src/app.ts` |
+| `/home/user/proj/src/index.ts` | `_sources/home/user/proj/src/index.ts` |
+| `C:\proj\src\a.ts` | `_sources/proj/src/a.ts` |
+| `../src/util.ts` | `_sources/src/util.ts` |
+| `src/my%20file.ts` | `_sources/src/my file.ts` |
+| `../../../etc/passwd` | `_sources/etc/passwd` (chặn thoát thư mục) |
+
+Nếu `.map` không chứa `sourcesContent` (nhiều site bỏ đi cho nhẹ), số mục bị bỏ qua
+được báo rõ trong `capture_*.txt`.
+
+---
+
+## 6. Bắt header (mới trong v3)
 
 Extension ghi nhận **cả request headers lẫn response headers** cho mỗi request:
 
@@ -159,7 +242,7 @@ dùng `credentials: 'include'`, kế thừa phiên đăng nhập của trình du
 
 ---
 
-## 5. Kiến trúc
+## 7. Kiến trúc
 
 ```
 ┌──────────────┐   webRequest (ngầm, mọi tab)   ┌──────────────────┐
@@ -199,7 +282,7 @@ lượng tải được chỉ phụ thuộc dung lượng đĩa, không phụ th
 
 ---
 
-## 6. Cấu trúc mã nguồn
+## 8. Cấu trúc mã nguồn
 
 ```
 src/
@@ -243,7 +326,7 @@ tools/
 
 ---
 
-## 7. Phát triển
+## 9. Phát triển
 
 ```bash
 yarn dev              # watch mode
@@ -275,7 +358,7 @@ Với Node đúng phiên bản (`.nvmrc` = v16) thì `yarn build` chạy bình t
 
 ---
 
-## 8. Khắc phục sự cố
+## 10. Khắc phục sự cố
 
 | Hiện tượng | Nguyên nhân & cách xử lý |
 |---|---|
@@ -288,7 +371,7 @@ Với Node đúng phiên bản (`.nvmrc` = v16) thì `yarn build` chạy bình t
 
 ---
 
-## 9. CI/CD — Build & Release tự động
+## 11. CI/CD — Build & Release tự động
 
 Workflow: [`.github/workflows/build-release.yml`](.github/workflows/build-release.yml)
 
@@ -346,7 +429,7 @@ Bất kỳ mục nào fail → workflow dừng, **không có release rác**.
 
 ---
 
-## 10. Giấy phép
+## 12. Giấy phép
 
 GPL-3.0+ — xem [LICENSE](LICENSE).
 
