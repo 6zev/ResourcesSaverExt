@@ -20,9 +20,9 @@
     "prettier": "prettier --write \"src/**/*.{js,json,css,scss,html}\"",
     "format": "prettier --write \"src/**/*.{js,json,css,scss,html}\"",
     "build:devtool": "node tools/build-devtool.mjs",
-    "copy:static": "mkdir -p unpacked2x/lib && cp -r ./src/static/* unpacked2x/",
-    "build:ci": "npm run clean:ci && mkdir -p unpacked2x && npm run copy:static && npm run build:devtool && node tools/rebuild-html.mjs",
+    "build:ci": "node tools/build-ci.mjs",
     "clean:ci": "rm -rf unpacked2x",
+    "verify": "node tools/validate-build.mjs",
     "zip": "cd unpacked2x && zip -r -q ../save-all-resources.zip ."
   },
   "alias": {

@@ -175,7 +175,14 @@ function main() {
   verifyHtmlReferences();
 
   const files = fs.readdirSync(DIST).filter((f) => fs.statSync(path.join(DIST, f)).isFile());
-  console.log(`\nunpacked2x/ có ${files.length} file ở tầng gốc.`);
+  console.log(`✓ unpacked2x/ có ${files.length} file ở tầng gốc.`);
 }
 
-main();
+export { main };
+
+// Chỉ tự chạy khi gọi trực tiếp `node tools/rebuild-html.mjs`.
+// Khi được import (vd từ build-ci.mjs) thì để bên gọi quyết định.
+const invokedDirectly =
+  process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (invokedDirectly) main();

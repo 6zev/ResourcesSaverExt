@@ -57,20 +57,32 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: 'npm'
 
-      # Dùng npm ci khi có lockfile của npm, ngược lại dùng yarn
+      # Cache node_modules giữa các lần chạy: bỏ qua bước install nặng nhất (~40-60s)
+      - name: Cache node_modules
+        id: cache-modules
+        uses: actions/cache@v4
+        with:
+          path: node_modules
+          key: ${{ runner.os }}-node${{ env.NODE_VERSION }}-modules-${{ hashFiles('package.json', 'yarn.lock', 'package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-node${{ env.NODE_VERSION }}-modules-
+
+      # Chỉ install khi cache trượt. Ưu tiên yarn vì repo có yarn.lock.
       - name: Install dependencies
+        if: steps.cache-modules.outputs.cache-hit != 'true'
         run: |
-          if [ -f package-lock.json ]; then
-            npm ci
-          elif [ -f yarn.lock ]; then
+          if [ -f yarn.lock ]; then
             corepack enable
-            yarn install --frozen-lockfile
+            yarn install --frozen-lockfile --ignore-scripts=false
+          elif [ -f package-lock.json ]; then
+            npm ci
           else
             npm install
           fi
 
-      # Build KHÔNG dùng Parcel: @parcel/watcher không có prebuild cho mọi môi trường,
-      # nên build:ci tự copy src/static và gọi esbuild cho bundle React của DevTools panel.
+      # Build KHÔNG dùng Parcel: @parcel/watcher không có prebuild cho mọi môi trường.
+      # build:ci chạy toàn bộ trong 1 process Node (không spawn npm lồng nhau) và
+      # tự sinh HTML + dọn chunk cũ. Không sourcemap, có minify.
       - name: Build
         run: npm run build:ci
 
@@ -90,12 +102,13 @@ jobs:
         run: |
           ZIP_NAME="save-all-resources-v${{ steps.version.outputs.version }}.zip"
           cd "$DIST_DIR"
-          zip -r -q "../$ZIP_NAME" .
+          # -1 nén nhanh nhất: file JS/CSS/HTML vốn đã minify, nén sâu không lợi
+          zip -r -q -1 "../$ZIP_NAME" .
           cd ..
           echo "zip_name=$ZIP_NAME" >> "$GITHUB_OUTPUT"
           ls -lh "$ZIP_NAME"
-          echo "--- Nội dung zip (20 dòng đầu) ---"
-          unzip -l "$ZIP_NAME" | head -20
+          echo "--- Nội dung zip (15 dòng đầu) ---"
+          unzip -l "$ZIP_NAME" | head -15
 
       # Xác định tag khi tạo release: từ ref khi push tag, hoặc từ input khi chạy tay.
       - name: Resolve tag
