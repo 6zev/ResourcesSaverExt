@@ -1,7 +1,7 @@
 {
   "name": "Save All Resources",
-  "version": "2.0.6",
-  "description": "Save all resources files with retaining folder structure.",
+  "version": "3.0.0",
+  "description": "Save all resources files with retaining folder structure. Background capture, no DevTools needed.",
   "author": "up209d",
   "homepage_url": "https://github.com/up209d/ResourcesSaverExt",
   "icons": {
@@ -16,7 +16,17 @@
     "service_worker": "background.js",
     "type": "module"
   },
-  "permissions": ["tabs", "downloads", "downloads.shelf"],
+  "permissions": [
+    "tabs",
+    "downloads",
+    "downloads.shelf",
+    "storage",
+    "scripting",
+    "webRequest",
+    "offscreen",
+    "declarativeNetRequest"
+  ],
+  "optional_permissions": ["activeTab"],
   "host_permissions": ["http://*/", "https://*/"],
   "optional_host_permissions": ["*://*/*"],
   "devtools_page": "devtool.html",

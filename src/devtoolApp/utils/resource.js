@@ -15,8 +15,35 @@ export const flashStatusDebounced = debounce((dispatch, message, timeout = 1000)
   dispatch(flashStatus(message, timeout));
 }, 50);
 
+/**
+ * v3: chuẩn hoá một "entry" bất kỳ về resource item của store.
+ *
+ * Chấp nhận 2 hình dạng:
+ *  A. Entry từ chrome.devtools.network (HAR) — có getContent() và request/response
+ *  B. Entry từ background chrome.webRequest — { url, type, statusCode, capturedAt }
+ */
 export const processNetworkResourceToStore = (dispatch, res) => {
-  // logIfDev('[NETWORK] Resource: ', res);
+  // --- Dạng B: entry capture ngầm từ background ---
+  if (!res?.getContent) {
+    const url = res?.url;
+    if (!url || /^(debugger:|chrome-extension:|ws:)/.test(url)) return;
+    const type = res?.type;
+    dispatch(
+      networkResourceActions.addNetworkResource({
+        source: SOURCES.NETWORK,
+        url,
+        type,
+        content: null,
+        encoding: null,
+        statusCode: res?.statusCode ?? null,
+        capturedAt: res?.capturedAt || Date.now(),
+        saveAs: resolveURLToPath(url, type, null),
+      })
+    );
+    return;
+  }
+
+  // --- Dạng A: entry HAR của DevTools ---
   flashStatusDebounced(dispatch, `[NETWORK] Processing: ${res.request?.url || `No Url`}`);
   if (res.request?.url && !res.request.url.match(`^(debugger:|chrome-extension:|ws:)`)) {
     res.getContent((content, encoding) => {
@@ -34,6 +61,8 @@ export const processNetworkResourceToStore = (dispatch, res) => {
           type,
           content,
           encoding,
+          statusCode: res.response?.status ?? null,
+          capturedAt: Date.now(),
           origin: res,
           saveAs: resolveURLToPath(res.request.url, type, content),
         })
@@ -42,8 +71,32 @@ export const processNetworkResourceToStore = (dispatch, res) => {
   }
 };
 
+/**
+ * v3: nhận 2 dạng item:
+ *  A. chrome.devtools.inspectedWindow resource — có getContent()
+ *  B. item thô từ content.js — { url, filename, path, type }
+ */
 export const processStaticResourceToStore = (dispatch, res) => {
-  // logIfDev('[STATIC] Resource: ', res);
+  // --- Dạng B: kết quả quét DOM từ content.js ---
+  if (!res?.getContent) {
+    const url = res?.url;
+    if (!url || /^(debugger:|chrome-extension:|ws:)/.test(url)) return;
+    const type = res?.type;
+    dispatch(
+      staticResourceActions.addStaticResource({
+        source: SOURCES.STATIC,
+        url,
+        type,
+        content: null,
+        encoding: null,
+        fromContentScript: true,
+        saveAs: resolveURLToPath(url, type, null),
+      })
+    );
+    return;
+  }
+
+  // --- Dạng A: resource của DevTools ---
   if (!res.url.match(`^(debugger:|chrome-extension:|ws:)`)) {
     flashStatusDebounced(dispatch, `[STATIC] Processing a resource: ${res.url || `No Url`}`);
     res.getContent(async (content, encoding) => {
@@ -56,7 +109,6 @@ export const processStaticResourceToStore = (dispatch, res) => {
         origin: res,
         saveAs: resolveURLToPath(res.url, res.type, content),
       };
-      // If content is a promise
       if (content?.then) {
         try {
           meta.content = await content;

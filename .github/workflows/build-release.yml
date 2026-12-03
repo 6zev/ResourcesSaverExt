@@ -1,0 +1,169 @@
+name: Build & Release Extension
+
+# Khi nào chạy:
+#  - push tag dạng v* (vd v3.0.0)  -> build rồi tạo GitHub Release đính kèm file .zip
+#  - push lên master/main          -> chỉ build để kiểm tra, upload artifact
+#  - chạy tay từ tab Actions       -> có thể chọn build & release
+on:
+  push:
+    branches: [master, main]
+    tags:
+      - 'v*'
+  pull_request:
+    branches: [master, main]
+  workflow_dispatch:
+    inputs:
+      release:
+        description: 'Tạo GitHub Release sau khi build?'
+        type: boolean
+        default: false
+      tag:
+        description: 'Tag cho release (vd v3.0.1). Bỏ trống sẽ dùng version trong manifest.json'
+        type: string
+        required: false
+
+# Cần quyền ghi để tạo Release
+permissions:
+  contents: write
+
+# Không chạy trùng: push liên tiếp sẽ huỷ lượt cũ
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: '20'
+  DIST_DIR: unpacked2x
+  ARTIFACT_NAME: save-all-resources-extension
+
+jobs:
+  # ------------------------------------------------------------------
+  # JOB 1: build extension, kiểm tra hợp lệ, đóng gói zip
+  # ------------------------------------------------------------------
+  build:
+    name: Build extension
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      zip_name: ${{ steps.pack.outputs.zip_name }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      # Dùng npm ci khi có lockfile của npm, ngược lại dùng yarn
+      - name: Install dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          elif [ -f yarn.lock ]; then
+            corepack enable
+            yarn install --frozen-lockfile
+          else
+            npm install
+          fi
+
+      # Build KHÔNG dùng Parcel: @parcel/watcher không có prebuild cho mọi môi trường,
+      # nên build:ci tự copy src/static và gọi esbuild cho bundle React của DevTools panel.
+      - name: Build
+        run: npm run build:ci
+
+      - name: Read version from manifest
+        id: version
+        run: |
+          VERSION=$(node -p "require('./src/static/manifest.json').version")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Manifest version: $VERSION"
+
+      # Chặn release nếu bundle/HTML hỏng hoặc version lệch nhau
+      - name: Validate build output
+        run: node tools/validate-build.mjs
+
+      - name: Package zip
+        id: pack
+        run: |
+          ZIP_NAME="save-all-resources-v${{ steps.version.outputs.version }}.zip"
+          cd "$DIST_DIR"
+          zip -r -q "../$ZIP_NAME" .
+          cd ..
+          echo "zip_name=$ZIP_NAME" >> "$GITHUB_OUTPUT"
+          ls -lh "$ZIP_NAME"
+          echo "--- Nội dung zip (20 dòng đầu) ---"
+          unzip -l "$ZIP_NAME" | head -20
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT_NAME }}-v${{ steps.version.outputs.version }}
+          path: save-all-resources-v${{ steps.version.outputs.version }}.zip
+          if-no-files-found: error
+          retention-days: 30
+
+  # ------------------------------------------------------------------
+  # JOB 2: tạo Release (chỉ khi push tag, hoặc chạy tay với release=true)
+  # ------------------------------------------------------------------
+  release:
+    name: Create GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    if: |
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'workflow_dispatch' && inputs.release)
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download artifact đã build
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT_NAME }}-v${{ needs.build.outputs.version }}
+
+      # Xác định tag: từ ref khi push tag, hoặc từ input khi chạy tay
+      - name: Resolve tag
+        id: tag
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          elif [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="v${{ needs.build.outputs.version }}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Tag sẽ dùng: $TAG"
+
+      - name: Tạo Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          name: Save All Resources v${{ needs.build.outputs.version }}
+          files: ${{ needs.build.outputs.zip_name }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          body: |
+            ## Save All Resources v${{ needs.build.outputs.version }}
+
+            Chrome extension tải toàn bộ tài nguyên của một trang web, giữ nguyên cấu trúc thư mục.
+
+            ### Cài đặt
+            1. Tải file `${{ needs.build.outputs.zip_name }}` ở mục Assets bên dưới và giải nén.
+            2. Mở `chrome://extensions`, bật **Chế độ dành cho nhà phát triển**.
+            3. Bấm **Tải tiện ích chưa đóng gói** và chọn thư mục vừa giải nén.
+
+            ### Điểm mới so với v2
+            - Capture ngầm bằng `chrome.webRequest` — **không cần mở DevTools**.
+            - Tải song song 6 luồng ở chế độ nền (offscreen + OPFS + fflate).
+            - Bắt được **request & response headers** (`Cookie`, `Authorization`, `Content-Type`…).
+            - Popup dạng cây thư mục theo domain, tick chọn từng file.
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

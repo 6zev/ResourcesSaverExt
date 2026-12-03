@@ -14,9 +14,11 @@ import { useAppRecordingStaticResource } from './hooks/useAppRecordingStaticReso
 import { useAppRecordingNetworkResource } from './hooks/useAppRecordingNetworkResource';
 
 export const DevToolApp = ({ initialChromeTab }) => {
+  const tabId = initialChromeTab?.id ?? chrome.devtools?.inspectedWindow?.tabId ?? null;
+
   useAppInit();
-  useAppRecordingStaticResource();
-  useAppRecordingNetworkResource();
+  useAppRecordingStaticResource(tabId);
+  useAppRecordingNetworkResource(tabId);
 
   const { dispatch } = useStore();
 

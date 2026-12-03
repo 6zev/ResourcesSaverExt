@@ -21,3 +21,9 @@ output
 
 # Distribution
 unpacked2x/*.zip
+
+# Build sản phẩm của CI (workflow upload lên Release, không commit)
+save-all-resources*.zip
+
+# DSH meow-memory (local, not recoverable if deleted)
+.dsh-meow/

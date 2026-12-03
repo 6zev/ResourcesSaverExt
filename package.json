@@ -1,7 +1,7 @@
 {
   "name": "resources-saver-extension",
-  "version": "2.0.6",
-  "description": "Chrome extension for one click downloading all resources!",
+  "version": "3.0.0",
+  "description": "Chrome extension for one click downloading all resources with background capture!",
   "browserslist": [
     "> 0.5%, last 2 versions, not dead"
   ],
@@ -17,7 +17,13 @@
     "reset": "yarn clean && rm -rf ./.cache && rm -rf ./.parcel-cache",
     "local": "rm -rf ./node_modules/parcel-plugin-local && yarn install --check-files && yarn reset",
     "auto": "rm -rf output && babel-node auto.js --presets @babel/preset-env",
-    "prettier": "yarn prettier"
+    "prettier": "prettier --write \"src/**/*.{js,json,css,scss,html}\"",
+    "format": "prettier --write \"src/**/*.{js,json,css,scss,html}\"",
+    "build:devtool": "node tools/build-devtool.mjs",
+    "copy:static": "mkdir -p unpacked2x/lib && cp -r ./src/static/* unpacked2x/",
+    "build:ci": "npm run clean:ci && mkdir -p unpacked2x && npm run copy:static && npm run build:devtool && node tools/rebuild-html.mjs",
+    "clean:ci": "rm -rf unpacked2x",
+    "zip": "cd unpacked2x && zip -r -q ../save-all-resources.zip ."
   },
   "alias": {
     "devtoolApp": "./src/devtoolApp",
@@ -55,6 +61,7 @@
     "parcel": "^2.7.0",
     "parcel-namer-resource-saver": "file:./plugins/parcel-namer-resource-saver",
     "puppeteer": "^21.3.8",
-    "sass": "^1.54.9"
+    "sass": "^1.54.9",
+    "esbuild": "^0.28.2"
   }
 }
