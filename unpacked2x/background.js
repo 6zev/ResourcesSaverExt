@@ -378,7 +378,7 @@ function broadcast(message) {
  * Bắt đầu một lượt tải: đẩy danh sách file vào storage (tránh tràn message),
  * bật offscreen document rồi giao việc.
  */
-async function startDownload({ files, zipName, keepStructure, beautify, ignoreNoContent, saveAs = true, batchTimestamp }) {
+async function startDownload({ files, zipName, keepStructure, beautify, ignoreNoContent, saveAs = true, batchTimestamp, tabId = null }) {
   if (currentRun) {
     return { success: false, message: 'Đang có một lượt tải chạy. Vui lòng đợi.' };
   }
@@ -400,6 +400,8 @@ async function startDownload({ files, zipName, keepStructure, beautify, ignoreNo
       saveAs,
       // Nếu panel đã chốt timestamp cho tên zip thì tôn trọng, không thì lấy giờ hiện tại
       batchTimestamp: batchTimestamp || null,
+      // tabId để offscreen nhờ đọc blob từ đúng tab
+      tabId,
       queuedAt: Date.now(),
     },
   });
@@ -528,6 +530,41 @@ const handlers = {
     return { success: true, kept, dropped };
   },
 
+  /**
+   * Lấy NỘI DUNG của một blob URL (issue #49, #61).
+   *
+   * Không thể fetch `blob:` trực tiếp từ background/offscreen — blob gắn với
+   * realm của tab. Phải nhờ content.js (chạy trong tab) gọi hàm hook ở MAIN world.
+   *
+   * Luồng: background -> content.js (executeScript) -> window.__SAVER_READ_BLOB__
+   *        -> postMessage -> content.js -> trả về base64 -> background.
+   *
+   * Về `frameId`: blobId chỉ là uuid cuối URL, KHÔNG duy nhất giữa các frame.
+   * Nếu để allFrames và lấy kết quả đầu tiên, ta có thể đọc blob của iframe
+   * (quảng cáo chẳng hạn) thay vì frame chính. Vì vậy content.js gắn frameId vào
+   * id (`<uuid>@<frameId>`) và ở đây ta dùng frameIds để giới hạn đúng frame.
+   */
+  'saver:readBlob': async ({ tabId, blobId, frameId = null }) => {
+    try {
+      const target = { tabId };
+      if (frameId !== null && frameId !== undefined) target.frameIds = [frameId];
+
+      const results = await chrome.scripting.executeScript({
+        target,
+        func: readBlobInPage,
+        args: [blobId],
+      });
+
+      const hit = (results || []).find((r) => r?.result?.ok);
+      if (hit) return { success: true, ...hit.result };
+
+      const firstErr = (results || []).map((r) => r?.result?.error).find(Boolean);
+      return { success: false, message: firstErr || 'không đọc được blob trong tab' };
+    } catch (err) {
+      return { success: false, message: String(err?.message || err) };
+    }
+  },
+
   /** Xoá bộ đệm capture của 1 tab (nút Reset) */
   'saver:clearTabResources': async ({ tabId }) => {
     tabResources.set(tabId, { entries: new Map(), startedAt: Date.now() });
@@ -541,13 +578,56 @@ const handlers = {
         target: { tabId, allFrames: true },
         files: ['content.js'],
       });
-      const flat = [];
+
+      // content.js trả về OBJECT {resources, blobs, sourceMapTargets, diagnostics}.
+      // Phải gom theo từng trường — nếu chỉ kiểm `Array.isArray(frame.result)` thì
+      // MỌI frame đều bị loại và kết quả luôn rỗng.
+      const resources = [];
+      const blobs = [];
+      const sourceMapTargets = [];
+      const diagnostics = [];
+
       for (const frame of results || []) {
-        if (Array.isArray(frame?.result)) flat.push(...frame.result);
+        const r = frame?.result;
+        if (!r) continue;
+
+        // Tương thích ngược: bản content.js cũ trả về mảng thuần
+        if (Array.isArray(r)) {
+          resources.push(...r);
+          continue;
+        }
+
+        if (Array.isArray(r.resources)) resources.push(...r.resources);
+
+        // Gắn frameId THẬT (từ chrome.scripting) vào từng blob. Registry blob là
+        // per-frame, nên khi đọc lại phải nhắm đúng frame — nếu để allFrames và
+        // lấy kết quả đầu tiên, ta có thể đọc blob của iframe (quảng cáo) thay vì
+        // của frame chính.
+        if (Array.isArray(r.blobs)) {
+          for (const b of r.blobs) blobs.push({ ...b, frameId: frame.frameId ?? 0 });
+        }
+
+        if (Array.isArray(r.sourceMapTargets)) sourceMapTargets.push(...r.sourceMapTargets);
+        if (r.diagnostics) diagnostics.push(r.diagnostics);
       }
-      return { success: true, resources: flat };
+
+      return {
+        success: true,
+        resources,
+        blobs,
+        // Gộp và khử trùng danh sách cần dò source map giữa các frame
+        sourceMapTargets: Array.from(new Set(sourceMapTargets)),
+        diagnostics: diagnostics.length === 1 ? diagnostics[0] : diagnostics,
+      };
     } catch (err) {
-      return { success: false, message: String(err?.message || err), resources: [] };
+      return {
+        success: false,
+        message: String(err?.message || err),
+        resources: [],
+        blobs: [],
+        sourceMapTargets: [],
+        diagnostics: null,
+      };
     }
   },
 
@@ -631,6 +711,72 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     .catch((err) => sendResponse({ success: false, message: String(err?.message || err) }));
   return true; // giữ kênh mở cho phản hồi bất đồng bộ
 });
+
+/* ------------------------------------------------------------------ *
+ * Hàm chạy TRONG TAB (được executeScript tuần tự hoá)
+ * ------------------------------------------------------------------ */
+
+/**
+ * Đọc nội dung một blob qua cầu nối MAIN world <-> ISOLATED world.
+ *
+ * Hàm này chạy ở world ISOLATED (mặc định của executeScript). Nó không truy cập
+ * được đối tượng Blob trong MAIN world, nên phải:
+ *   1. Gọi `window.__SAVER_READ_BLOB__` — hàm do blob-hooks.js cài ở MAIN world,
+ *      nhưng ở ISOLATED world `window` là proxy nên gọi được hàm đó.
+ *   2. Hàm hook trả kết quả bằng `window.postMessage`; ở đây ta lắng nghe.
+ *
+ * Lưu ý: HÀM NÀY PHẢI TỰ CHỨA — executeScript chạy nó ở tab, không có closure
+ * của background.js. Vì vậy mọi thứ cần thiết đều khai báo bên trong.
+ */
+function readBlobInPage(blobId) {
+  return new Promise((resolve) => {
+    const requestId = `rb_${Date.now()}_${Math.random().toString(16).slice(2)}`;
+
+    let settled = false;
+    const done = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      window.removeEventListener('message', onMessage);
+      resolve(value);
+    };
+
+    function onMessage(event) {
+      // Chỉ nhận message của chính trang này (không nhận từ iframe khác origin)
+      if (event.source !== window) return;
+      const d = event.data;
+      if (!d || !d.__saverBlobReply || d.requestId !== requestId) return;
+      done({
+        ok: !!d.ok,
+        base64: d.base64 || null,
+        size: d.size ?? null,
+        type: d.type || '',
+        name: d.name || null,
+        ext: d.ext || '',
+        revoked: !!d.revoked,
+        error: d.error || null,
+      });
+    }
+
+    window.addEventListener('message', onMessage);
+
+    const timer = setTimeout(() => {
+      done({ ok: false, error: 'hết thời gian chờ đọc blob' });
+    }, 20000);
+
+    // Kích hoạt hàm hook ở MAIN world
+    try {
+      if (typeof window.__SAVER_READ_BLOB__ !== 'function') {
+        done({ ok: false, error: 'blob hook chưa được cài trong trang này' });
+        return;
+      }
+      // Không await: hook tự postMessage kết quả về
+      window.__SAVER_READ_BLOB__(blobId, requestId);
+    } catch (err) {
+      done({ ok: false, error: String(err?.message || err) });
+    }
+  });
+}
 
 /* ------------------------------------------------------------------ *
  * 5. TIỆN ÍCH DÙNG CHUNG CHO OFFSCREEN / UI

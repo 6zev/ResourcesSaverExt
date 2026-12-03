@@ -54,6 +54,7 @@ const REQUIRED = [
   'manifest.json',
   'background.js',
   'content.js',
+  'blob-hooks.js',
   'offscreen.html',
   'offscreen.js',
   'popup.html',
@@ -90,6 +91,10 @@ check('có action.default_popup', !!manifest.action?.default_popup);
 check('background.service_worker', !!manifest.background?.service_worker);
 check('background.type = module', manifest.background?.type === 'module');
 check('có devtools_page', !!manifest.devtools_page);
+check('đăng ký blob-hooks ở MAIN world document_start',
+  (manifest.content_scripts || []).some((cs) =>
+    (cs.js || []).includes('blob-hooks.js') && cs.world === 'MAIN' && cs.run_at === 'document_start'
+  ));
 for (const perm of ['webRequest', 'offscreen', 'scripting', 'downloads', 'storage', 'tabs', 'declarativeNetRequest']) {
   check(`permission: ${perm}`, (manifest.permissions || []).includes(perm));
 }
@@ -142,6 +147,7 @@ check('kích thước bundle hợp lý (>500KB)', bundle.length > 500_000, `${(b
 /* ---------- 6. quy ước đặt tên ---------- */
 section('6. Quy ước đặt tên');
 const offscreen = read('offscreen.js');
+const background = read('background.js');
 const naming = read('lib/naming.js');
 check('naming.js có buildTimestamp', naming.includes('buildTimestamp'));
 check('offscreen dùng allocator giữ tên gốc', offscreen.includes('createPlainAllocator'));
@@ -156,13 +162,17 @@ check('zip có error log', offscreen.includes('error_'));
 check('zip có capture report .txt', offscreen.includes('capture_') && offscreen.includes('buildCaptureReport'));
 check('zip có capture report .csv', offscreen.includes('buildCaptureCsv'));
 check('có khử trùng URL (dedupeResources)', offscreen.includes('dedupeResources'));
+check(
+  'có hook blob ở MAIN world',
+  background.includes('readBlobInPage') && background.includes('saver:readBlob')
+);
+check('offscreen xử lý blob riêng', offscreen.includes('resolveBlobContent'));
 check('có retry khi tải lỗi', offscreen.includes('MAX_RETRIES') && offscreen.includes('isRetryable'));
 check('có tái tạo mã nguồn từ sourcemap', offscreen.includes('extractSourcesFromMap'));
 check('khử trùng đường dẫn nguồn giữa các map', offscreen.includes('usedSourcePaths'));
 
 /* ---------- 7. header capture ---------- */
 section('7. Bắt header');
-const background = read('background.js');
 check('có onBeforeSendHeaders', background.includes('onBeforeSendHeaders'));
 check('có onHeadersReceived', background.includes('onHeadersReceived'));
 check('có headersToObject', background.includes('headersToObject'));

@@ -314,10 +314,60 @@
     /* ignore */
   }
 
+  /* ------------------------------------------------------------------ *
+   * 5. Blob URL do trang tạo (issue #49, #61)
+   *
+   * blob-hooks.js chạy ở MAIN world và ghi danh sách vào window.__SAVER_BLOBS__.
+   * Ở đây ta liệt kê chúng và báo về background kèm metadata. NỘI DUNG blob
+   * không lấy ngay (nặng), mà lấy theo yêu cầu khi người dùng chọn tải.
+   * ------------------------------------------------------------------ */
+  const blobItems = [];
+  try {
+    const listFn = window.__SAVER_LIST_BLOBS__;
+    if (typeof listFn === 'function') {
+      for (const b of listFn()) {
+        const safeName = b.name || `${b.id}${b.ext ? '.' + b.ext : ''}`;
+        blobItems.push({
+          url: b.url,
+          // blobId là id trong registry của frame này. Vì registry là per-frame,
+          // background phải đọc lại ở ĐÚNG frame đã liệt kê — nó lấy frameId thật
+          // từ kết quả executeScript (xem saver:scanDom), rồi truyền lại khi đọc.
+          blobId: b.id,
+          filename: safeName,
+          path: `/_blob/${safeName}`,
+          type: classifyBlob(b.type),
+          origin: 'blob-hook',
+          size: b.size,
+          mimeType: b.type || null,
+          revoked: !!b.revoked,
+          capturedAt: b.createdAt || Date.now(),
+          isBlob: true,
+        });
+      }
+    }
+  } catch (err) {
+    console.warn('[SAVER] không đọc được danh sách blob:', err?.message);
+  }
+
+  /** Blob thường là ảnh/media/tài liệu — dùng MIME để phân loại chính xác hơn */
+  function classifyBlob(mime) {
+    const m = String(mime || '').toLowerCase();
+    if (m.startsWith('image/')) return 'img';
+    if (m.startsWith('video/') || m.startsWith('audio/')) return 'media';
+    if (m === 'application/pdf') return 'document';
+    if (m.includes('json')) return 'json';
+    if (m.includes('javascript')) return 'js';
+    if (m.includes('css')) return 'css';
+    if (m.startsWith('font/')) return 'font';
+    return 'blob';
+  }
+
   window.__SAVER_SOURCE_MAP_RE__ = SOURCE_MAP_RE.source;
 
   return {
     resources: out.filter((r) => r.url),
+    // Tài nguyên blob do trang tạo, kèm id để lấy nội dung sau
+    blobs: blobItems,
     // Danh sách file cần dò source map — popup sẽ fetch để tìm .map
     sourceMapTargets: sourceMapTargets.filter(Boolean).slice(0, 200),
     // Thông tin chẩn đoán để đưa vào capture report
@@ -325,6 +375,8 @@
       roots: collectRoots(document).length,
       iframes: document.querySelectorAll('iframe').length,
       hasShadowDom: collectRoots(document).length > 1,
+      blobs: blobItems.length,
+      blobHookActive: typeof window.__SAVER_LIST_BLOBS__ === 'function',
     },
   };
 })();

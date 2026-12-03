@@ -133,15 +133,19 @@ function isRestrictedUrl(url) {
   return /^(chrome|edge|about|devtools|chrome-extension|moz-extension|view-source):/i.test(url || '');
 }
 
-/** Gộp kết quả webRequest + DOM, khử trùng theo URL */
-function mergeResources(networkItems, domItems) {
+/** Gộp kết quả webRequest + DOM + blob hook, khử trùng theo URL */
+function mergeResources(networkItems, domItems, blobItems = []) {
   const seen = new Set();
   const merged = [];
   let id = 0;
 
   const push = (item) => {
     if (!item || !item.url) return;
-    if (/^(data:|blob:|chrome-extension:|javascript:)/i.test(item.url)) return;
+    // blob: chỉ bỏ khi KHÔNG phải blob do hook bắt được (blob-hook có isBlob + blobId
+    // nên nội dung lấy được qua cầu nối; còn blob: xuất hiện lẻ trong webRequest thì
+    // không đọc được, giữ lại cũng vô nghĩa).
+    const isHookedBlob = !!item.isBlob && !!item.blobId;
+    if (!isHookedBlob && /^(data:|blob:|chrome-extension:|javascript:)/i.test(item.url)) return;
     if (seen.has(item.url)) {
       // Nếu bản ghi cũ chưa rõ loại mà bản mới rõ hơn thì bổ sung
       const prev = merged.find((r) => r.url === item.url);
@@ -155,13 +159,18 @@ function mergeResources(networkItems, domItems) {
     let filename = item.filename || '';
     let path = item.path || '';
     if (!filename) {
-      try {
-        const u = new URL(item.url);
-        path = u.pathname || '/';
-        filename = decodeURIComponent(path.substring(path.lastIndexOf('/') + 1)) || 'index.html';
-      } catch {
-        filename = 'unknown';
-        path = '/';
+      if (isHookedBlob) {
+        filename = item.blobId;
+        path = `/_blob/${filename}`;
+      } else {
+        try {
+          const u = new URL(item.url);
+          path = u.pathname || '/';
+          filename = decodeURIComponent(path.substring(path.lastIndexOf('/') + 1)) || 'index.html';
+        } catch {
+          filename = 'unknown';
+          path = '/';
+        }
       }
     }
     if (path.endsWith('/')) path += 'index.html';
@@ -176,11 +185,19 @@ function mergeResources(networkItems, domItems) {
       capturedAt: item.capturedAt || Date.now(),
       source: item.source || 'dom',
       ok: item.statusCode == null ? true : item.statusCode >= 200 && item.statusCode < 400,
+      // Trường dành riêng cho blob do hook bắt
+      isBlob: isHookedBlob || undefined,
+      blobId: item.blobId || undefined,
+      frameId: item.frameId ?? undefined,
+      revoked: item.revoked || undefined,
+      mimeType: item.mimeType || undefined,
+      size: item.size ?? undefined,
     });
   };
 
   (networkItems || []).forEach(push);
   (domItems || []).forEach(push);
+  (blobItems || []).forEach(push);
   return merged;
 }
 
@@ -280,6 +297,9 @@ async function scanCurrentPage({ scanDom = true } = {}) {
   if (!tabs?.length) tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
   currentTab = tabs?.[0];
   if (!currentTab?.id) {
+    // Quan trọng: phải XOÁ currentTab, không chỉ return. Nếu giữ giá trị cũ,
+    // payload tải sau đó sẽ mang tabId của tab trước → offscreen đọc blob nhầm tab.
+    currentTab = null;
     els.tree.innerHTML = '<div class="placeholder">Không xác định được tab đang xem.</div>';
     return;
   }
@@ -309,12 +329,14 @@ async function scanCurrentPage({ scanDom = true } = {}) {
   scanDiagnostics = domPayload.diagnostics || null;
   sourceMapTargets = (domPayload.sourceMapTargets || []).filter(Boolean);
 
-  allResources = mergeResources(netItems, domItems);
+  const blobItems = (domPayload.blobs || []).filter((b) => b.url);
+  allResources = mergeResources(netItems, domItems, blobItems);
   render(allResources);
 
   const shadowNote = scanDiagnostics?.hasShadowDom ? ' · có Shadow DOM' : '';
+  const blobNote = blobItems.length ? ` · ${blobItems.length} blob` : '';
   setStatus(
-    `Capture ngầm: ${netItems.length} request · DOM: ${domItems.length} · Tổng: ${allResources.length} tài nguyên${shadowNote}`
+    `Capture ngầm: ${netItems.length} request · DOM: ${domItems.length} · Tổng: ${allResources.length} tài nguyên${shadowNote}${blobNote}`
   );
 
   if (allResources.length) {
@@ -458,6 +480,7 @@ const TYPE_ICONS = {
   js: '📜',
   font: '🔤',
   map: '🗺',
+  blob: '🫧',
   json: '🧾',
   document: '📄',
   xhr: '🔌',
@@ -678,6 +701,10 @@ async function downloadFiles(files, hint) {
     contentLength: r.contentLength ?? null,
     ip: r.ip || null,
     completedAt: r.completedAt || null,
+    // Blob do hook bắt: offscreen phải nhờ background đọc nội dung, không fetch
+    isBlob: r.isBlob || undefined,
+    blobId: r.blobId || undefined,
+    frameId: r.frameId ?? undefined,
   }));
 
   const res = await sendWithRetry({
@@ -688,6 +715,7 @@ async function downloadFiles(files, hint) {
     beautify: els.chkBeautify.checked,
     ignoreNoContent: els.chkNoContent.checked,
     saveAs: els.chkSaveAs.checked,
+    tabId: currentTab?.id || null,
     keepAllVersions: !!els.chkKeepVersions?.checked,
     extractSources: !!els.chkSources?.checked,
     // Đưa chẩn đoán quét DOM vào capture report

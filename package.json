@@ -1,6 +1,6 @@
 {
   "name": "resources-saver-extension",
-  "version": "3.1.0",
+  "version": "3.2.0",
   "description": "Chrome extension for one click downloading all resources with background capture!",
   "browserslist": [
     "> 0.5%, last 2 versions, not dead"

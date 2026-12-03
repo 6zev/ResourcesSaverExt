@@ -14,6 +14,7 @@ Bản v3 khác biệt hoàn toàn so với v2:
 | Header | — | **bắt request + response headers** (`Cookie`, `Authorization`, `Content-Type`, `Content-Length`…) |
 | Báo cáo | không có | **`capture_*.txt` + `capture_*.csv`** liệt kê mọi request, header, lý do file thiếu |
 | Sourcemap | không có | **tái tạo mã nguồn `.ts/.tsx` gốc** từ `sourcesContent` |
+| Blob URL | bỏ sót hoàn toàn | **hook `createObjectURL`** ở MAIN world, đọc được cả blob đã revoke |
 | Lọc & ghi | không có | **lọc URL glob** (`*.js|!*min.js`), **tạm dừng ghi**, chọn từng file trên cây |
 | Khử trùng | trùng lặp nhiều bản | **gộp theo URL canonical**, giữ bản ghi đầy đủ thông tin nhất |
 | Tải lại | không có | **thử lại 2 lần** với backoff cho lỗi tạm thời (429/5xx/timeout) |
@@ -204,7 +205,40 @@ Nếu `.map` không chứa `sourcesContent` (nhiều site bỏ đi cho nhẹ), s
 
 ---
 
-## 6. Bắt header (mới trong v3)
+## 6. Bắt `blob:` URL do trang tự tạo (mới trong v3.2)
+
+Trang web hiện đại hay tạo ảnh/video bằng `URL.createObjectURL(blob)` rồi gán vào DOM.
+URL dạng `blob:https://site.com/<uuid>` **không thể fetch lại** — nó gắn với origin +
+session của tab và thường đã bị `revokeObjectURL` gọi. webRequest thấy URL nhưng
+không lấy được nội dung, nên bản gốc chỉ có thể bỏ sót.
+
+Extension chèn một hook vào **đầu trang, ở world MAIN**, bọc `URL.createObjectURL`
+trước khi trang kịp gọi. Mỗi blob được giữ tham chiếu gốc — thứ không bị thu hồi khỏi
+bộ nhớ JS — nên đọc được nội dung **kể cả sau khi trang đã revoke URL**.
+
+```
+example.com_20261203-131500.zip
+└── _blob/
+    ├── photo.jpg          ← từ URL.createObjectURL
+    └── clip.mp4
+```
+
+File có tên gốc (khi trang dùng `File`) sẽ giữ đúng tên đó; blob thuần được đặt tên
+theo UUID và ghép đuôi từ MIME.
+
+### Giới hạn cần biết
+
+| Giới hạn | Chi tiết |
+|---|---|
+| Chỉ blob tạo SAU khi hook cài | Hook chạy ở `document_start` nên gần như luôn bắt được |
+| Tối đa 300 blob / frame | Vượt thì **loại blob cũ nhất**, giữ blob mới (trang lazy-load vô hạn) |
+| Tối đa 64 MB / blob | Lớn hơn sẽ báo lỗi và bỏ qua |
+| Không bắt được blob từ Worker | Worker có realm riêng, hook không với tới |
+| Tốn RAM của tab | Blob được giữ trong bộ nhớ trang cho tới khi bạn tải xong |
+
+---
+
+## 7. Bắt header (mới trong v3)
 
 Extension ghi nhận **cả request headers lẫn response headers** cho mỗi request:
 
@@ -242,7 +276,7 @@ dùng `credentials: 'include'`, kế thừa phiên đăng nhập của trình du
 
 ---
 
-## 7. Kiến trúc
+## 8. Kiến trúc
 
 ```
 ┌──────────────┐   webRequest (ngầm, mọi tab)   ┌──────────────────┐
@@ -282,7 +316,7 @@ lượng tải được chỉ phụ thuộc dung lượng đĩa, không phụ th
 
 ---
 
-## 8. Cấu trúc mã nguồn
+## 9. Cấu trúc mã nguồn
 
 ```
 src/
@@ -326,7 +360,7 @@ tools/
 
 ---
 
-## 9. Phát triển
+## 10. Phát triển
 
 ```bash
 yarn dev              # watch mode
@@ -358,7 +392,7 @@ Với Node đúng phiên bản (`.nvmrc` = v16) thì `yarn build` chạy bình t
 
 ---
 
-## 10. Khắc phục sự cố
+## 11. Khắc phục sự cố
 
 | Hiện tượng | Nguyên nhân & cách xử lý |
 |---|---|
@@ -371,7 +405,7 @@ Với Node đúng phiên bản (`.nvmrc` = v16) thì `yarn build` chạy bình t
 
 ---
 
-## 11. CI/CD — Build & Release tự động
+## 12. CI/CD — Build & Release tự động
 
 Workflow: [`.github/workflows/build-release.yml`](.github/workflows/build-release.yml)
 
@@ -429,7 +463,7 @@ Bất kỳ mục nào fail → workflow dừng, **không có release rác**.
 
 ---
 
-## 12. Giấy phép
+## 13. Giấy phép
 
 GPL-3.0+ — xem [LICENSE](LICENSE).
 

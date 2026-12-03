@@ -328,7 +328,7 @@ async function handleBackgroundDownload(runId) {
     const payload = storage?.payload;
     if (!payload?.files?.length) throw new Error('Hàng đợi rỗng — không có gì để tải.');
 
-    const { files: rawFiles, zipName, keepStructure, beautify, ignoreNoContent, saveAs, batchTimestamp: givenStamp, queuedAt, domScanned, keepAllVersions = false, extractSources = false } = payload;
+    const { files: rawFiles, zipName, keepStructure, beautify, ignoreNoContent, saveAs, batchTimestamp: givenStamp, queuedAt, domScanned, keepAllVersions = false, extractSources = false, tabId: blobTabId = null } = payload;
     if (!rawFiles?.length) throw new Error('Hàng đợi rỗng — không có gì để tải.');
 
     // Khử trùng theo URL canonical (issue upstream #66: zip đầy file trùng lặp).
@@ -391,7 +391,63 @@ async function handleBackgroundDownload(runId) {
         for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
         return { bytes, filename: file.filename, contentType: '', status: 200, fromMemory: true };
       }
+
+      // Blob URL: KHÔNG fetch được từ đây (blob gắn với realm của tab).
+      // Phải nhờ background gọi content.js đọc qua hook ở MAIN world.
+      if (file.isBlob || String(file.url || '').startsWith('blob:')) {
+        return resolveBlobContent(file);
+      }
+
       return downloadOne(file, PER_FILE_TIMEOUT_MS);
+    }
+
+    /**
+     * Lấy nội dung blob qua cầu nối background -> content.js -> MAIN world.
+     * Trả về cùng hình dạng với downloadOne() để phần còn lại không cần biết.
+     */
+    async function resolveBlobContent(file) {
+      let res;
+      try {
+        res = await chrome.runtime.sendMessage({
+          action: 'saver:readBlob',
+          tabId: blobTabId,
+          blobId: file.blobId || String(file.url).split('/').pop(),
+          // Giới hạn đúng frame đã liệt kê blob, tránh đọc nhầm blob của iframe
+          frameId: file.frameId ?? null,
+        });
+      } catch (err) {
+        // sendMessage có thể reject (tab đã đóng, không có receiver...).
+        // Phải gắn cờ ở đây nữa, nếu không capture report phân loại nhầm
+        // thành lỗi mạng chung thay vì lỗi đọc blob.
+        const wrapped = new Error(`không gọi được cầu nối blob: ${err?.message || err}`);
+        wrapped.isBlobError = true;
+        throw wrapped;
+      }
+
+      // Dùng `== null` chứ không `!res.base64`: blob 0 byte có base64 là chuỗi rỗng
+      // và vẫn là nội dung HỢP LỆ.
+      if (!res?.success || res.base64 == null) {
+        const err = new Error(res?.message || 'không đọc được nội dung blob');
+        err.isBlobError = true;
+        throw err;
+      }
+
+      const bin = atob(res.base64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+
+      // Tên file: ưu tiên tên gốc của File, rồi ghép đuôi từ MIME
+      let filename = sanitizeSegment(res.name || file.filename || 'blob');
+      if (!/\.[A-Za-z0-9]{1,6}$/.test(filename) && res.ext) filename = `${filename}.${res.ext}`;
+
+      return {
+        bytes,
+        filename,
+        contentType: res.type || '',
+        status: 200,
+        fromBlobHook: true,
+        blobRevoked: !!res.revoked,
+      };
     }
 
     async function worker() {
@@ -454,6 +510,7 @@ async function handleBackgroundDownload(runId) {
             statusCode: file.statusCode ?? null,
             type: file.type || null,
             fromMemory: !!dl.fromMemory,
+            fromBlobHook: !!dl.fromBlobHook,
             retries: dl.retries || 0,
             requestHeaders: file.requestHeaders || null,
             responseHeaders: file.responseHeaders || null,
