@@ -55,30 +55,69 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION }}
-          cache: 'npm'
+          # Repo dùng yarn.lock (không có package-lock.json) → cache của setup-node
+          # phải là 'yarn', nếu để 'npm' thì bước setup sẽ lỗi vì thiếu lockfile.
+          cache: 'yarn'
 
-      # Cache node_modules giữa các lần chạy: bỏ qua bước install nặng nhất (~40-60s)
+      # Cache node_modules giữa các lần chạy: bỏ qua bước install nặng nhất.
       - name: Cache node_modules
         id: cache-modules
         uses: actions/cache@v4
         with:
           path: node_modules
-          key: ${{ runner.os }}-node${{ env.NODE_VERSION }}-modules-${{ hashFiles('package.json', 'yarn.lock', 'package-lock.json') }}
+          key: ${{ runner.os }}-node${{ env.NODE_VERSION }}-modules-${{ hashFiles('package.json', 'yarn.lock') }}
           restore-keys: |
             ${{ runner.os }}-node${{ env.NODE_VERSION }}-modules-
 
-      # Chỉ install khi cache trượt. Ưu tiên yarn vì repo có yarn.lock.
+      # Chỉ install khi cache trượt.
+      #
+      # Những điều đã học được từ các lần chạy fail trước (đừng bỏ):
+      #
+      #  * KHÔNG dùng `corepack enable` — nó ghi đè shim yarn của runner, và với
+      #    yarn.lock định dạng v1 thì `yarn install` chết.
+      #  * KHÔNG dùng `--frozen-lockfile` — yarn.lock cũ hơn package.json
+      #    (esbuild được thêm sau), frozen sẽ báo "lockfile needs to be updated".
+      #  * TUYỆT ĐỐI KHÔNG dùng `--ignore-optional` / `--omit=optional`:
+      #    esbuild giữ binary theo nền tảng (vd @esbuild/linux-x64) trong chính
+      #    optionalDependencies của nó. Bỏ optional → esbuild cài được nhưng
+      #    thiếu binary, và build chết với "The package @esbuild/<platform>
+      #    could not be found". Đây là bẫy rất khó thấy vì `require('esbuild').version`
+      #    vẫn in ra bình thường.
+      #  * Vì vậy parcel/@parcel/puppeteer được chuyển sang optionalDependencies
+      #    của repo (không cài khi không cần), và nếu lỡ có mặt thì gỡ ở step sau.
+      #  * `--ignore-scripts` là đủ để chặn postinstall của puppeteer (~150MB
+      #    Chromium) mà không đụng tới binary của esbuild.
       - name: Install dependencies
         if: steps.cache-modules.outputs.cache-hit != 'true'
         run: |
           if [ -f yarn.lock ]; then
-            corepack enable
-            yarn install --frozen-lockfile --ignore-scripts=false
+            yarn install \
+              --ignore-engines \
+              --ignore-scripts \
+              --network-timeout 600000
           elif [ -f package-lock.json ]; then
-            npm ci
+            npm ci --ignore-scripts
           else
-            npm install
+            npm install --ignore-scripts
           fi
+
+      # Parcel không cần cho build (đã chuyển sang optionalDependencies).
+      # Nếu nó lỡ được cài thì gỡ đi để chắc chắn không đụng tới native module.
+      - name: Drop Parcel if present
+        run: |
+          rm -rf node_modules/parcel node_modules/@parcel node_modules/puppeteer 2>/dev/null || true
+          echo "Đã dọn parcel/puppeteer (không ảnh hưởng build: esbuild + react vẫn còn)"
+
+      # Kiểm tra esbuild thực sự CHẠY ĐƯỢC (không chỉ resolve được package).
+      # require.resolve chỉ đọc package.json nên sẽ pass giả khi thiếu binary.
+      - name: Verify build tooling
+        run: |
+          node -e "
+            const esbuild = require('esbuild');
+            esbuild.transform('const a=1', { loader: 'js' })
+              .then(() => console.log('esbuild chạy được, version', esbuild.version))
+              .catch((e) => { console.error('esbuild KHÔNG chạy được:', e.message); process.exit(1); });
+          "
 
       # Build KHÔNG dùng Parcel: @parcel/watcher không có prebuild cho mọi môi trường.
       # build:ci chạy toàn bộ trong 1 process Node (không spawn npm lồng nhau) và
