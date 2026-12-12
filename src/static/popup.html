@@ -12,7 +12,9 @@
       <header class="saver-header">
         <div class="saver-title">
           <span>Save All Resources</span>
-          <sup id="version-label">v3.0.0</sup>
+          <!-- Version do popup.js điền từ manifest (đừng hardcode: bản cũ để "v3.0.0"
+               trong khi manifest đã lên 3.2.0 và không ai cập nhật lại) -->
+          <sup id="version-label">v…</sup>
         </div>
         <div class="saver-status" id="status">Đang quét…</div>
       </header>
@@ -57,12 +59,29 @@
         <label class="opt" title="Đọc sourcesContent trong file .map để ghi ra mã nguồn .ts/.tsx gốc">
           <input type="checkbox" id="chk-sources" /> Tái tạo mã nguồn gốc từ sourcemap
         </label>
+        <label
+          class="opt opt-inline"
+          title="File lớn hơn mức này bị bỏ qua ngay từ header Content-Length (không tải về rồi mới vứt). Rất hữu ích với site video/ảnh lớn — lý do bỏ qua được ghi trong capture_*.txt"
+        >
+          <span>Giới hạn mỗi file</span>
+          <select id="sel-maxsize">
+            <option value="512">512 MB</option>
+            <option value="200">200 MB</option>
+            <option value="100">100 MB</option>
+            <option value="50">50 MB</option>
+            <option value="20">20 MB</option>
+            <option value="0">không giới hạn</option>
+          </select>
+        </label>
       </section>
 
       <footer class="saver-footer">
         <div class="counter" id="counter">0 file</div>
         <div class="actions">
           <button class="btn btn-ghost" id="btn-clear">Xoá đệm</button>
+          <!-- Hiện ra khi có lượt tải chạy: cắt mọi request đang treo.
+               Không có nút này thì một file treo là hết đường, phải gỡ extension. -->
+          <button class="btn btn-danger" id="btn-cancel" hidden>Huỷ</button>
           <button class="btn btn-primary" id="btn-download">Tải xuống</button>
         </div>
       </footer>

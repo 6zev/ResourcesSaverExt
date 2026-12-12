@@ -119,6 +119,13 @@ jobs:
               .catch((e) => { console.error('esbuild KHÔNG chạy được:', e.message); process.exit(1); });
           "
 
+      # Test hồi quy cho bug "treo ở 90-98%": test này dựng một HTTP server cố tình
+      # gửi header + một đoạn body rồi im lặng, rồi kiểm tra lib/download.js cắt được
+      # lượt tải đó (và cả việc chặn file quá lớn, huỷ giữa luồng, không cắt oan file
+      # chảy chậm). Không cần mạng ngoài, chạy vài giây.
+      - name: Test chống treo khi tải
+        run: npm run test:download
+
       # Build KHÔNG dùng Parcel: @parcel/watcher không có prebuild cho mọi môi trường.
       # build:ci chạy toàn bộ trong 1 process Node (không spawn npm lồng nhau) và
       # tự sinh HTML + dọn chunk cũ. Không sourcemap, có minify.
@@ -191,9 +198,17 @@ jobs:
 
             ### Điểm mới so với v2
             - Capture ngầm bằng `chrome.webRequest` — **không cần mở DevTools**.
-            - Tải song song 6 luồng ở chế độ nền (offscreen + OPFS + fflate).
+            - Tải song song 8 luồng ở chế độ nền (offscreen + OPFS + fflate).
             - Bắt được **request & response headers** (`Cookie`, `Authorization`, `Content-Type`…).
             - Popup dạng cây thư mục theo domain, tick chọn từng file.
+
+            ### Sửa ở v3.3
+            - **Hết treo ở 90-98%**: mỗi file có trần thời gian cho cả body, tự cắt khi
+              server ngừng gửi dữ liệu, và vì vậy tải lại không còn bị từ chối.
+            - Nút **Huỷ** lượt tải đang chạy.
+            - **Giới hạn dung lượng mỗi file** — chặn media vài trăm MB trước khi tải.
+            - Tái tạo mã nguồn từ sourcemap và "giữ mọi phiên bản" nay thực sự hoạt động.
+            - Đóng offscreen chậm 30 giây để file zip tải về không bị hỏng.
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 

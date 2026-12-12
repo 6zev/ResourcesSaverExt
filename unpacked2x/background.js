@@ -26,6 +26,20 @@ let currentRun = null;
 let creatingOffscreen = null;
 
 /**
+ * Một lượt tải bị coi là "đã chết" nếu không nhận được nhịp tim nào trong bao lâu.
+ *
+ * Offscreen gửi nhịp tim mỗi 4 giây (kể cả khi đang tải file lớn) và báo tiến trình
+ * theo từng file, nên im lặng lâu thế này gần như chắc chắn là nó đã bị đóng hoặc
+ * crash vì hết bộ nhớ. Khi đó phải TỰ ĐỘNG mở khoá: nếu không, `currentRun` kẹt
+ * vĩnh viễn và mọi lần tải lại đều bị từ chối bằng "Đang có một lượt tải chạy" —
+ * đúng tình trạng người dùng gặp phải khi tải từ một site video bị treo giữa chừng.
+ *
+ * Để 3 phút (chứ không phải 30-60 giây) vì một file media lớn có thể mất gần 60 giây
+ * mới xong, và ta thà chậm mở khoá còn hơn cắt nhầm một lượt đang chạy thật.
+ */
+const RUN_STALE_MS = 180_000;
+
+/**
  * Trạng thái ghi (issue upstream #45 "Start & stop capturing").
  *
  * Mặc định BẬT để hành vi cũ giữ nguyên: nạp extension là ghi ngay.
@@ -365,6 +379,49 @@ async function closeOffscreenDocument() {
   }
 }
 
+/**
+ * Giải phóng lượt tải đang kẹt (không còn nhịp tim, hoặc offscreen đã biến mất).
+ * Trả về true nếu vừa mở khoá. Đây là lưới an toàn để lần tải sau luôn chạy được.
+ *
+ * Cố tình DÈ DẶT: chỉ kết luận khi có bằng chứng rõ, vì nếu ta xoá nhầm một lượt
+ * đang chạy thì người dùng có thể khởi động lượt thứ hai chồng lên lượt thứ nhất.
+ */
+async function releaseStaleRun() {
+  if (!currentRun) return false;
+
+  const silentFor = Date.now() - (currentRun.lastProgressAt || currentRun.startedAt || 0);
+
+  // 'unknown' khi trình duyệt không có chrome.runtime.getContexts.
+  let offscreenState = 'unknown';
+  try {
+    offscreenState = (await hasOffscreenDocument(OFFSCREEN_PATH)) ? 'alive' : 'gone';
+  } catch {
+    offscreenState = 'unknown';
+  }
+
+  // (a) Im lặng rất lâu: chắc chắn chết (nhịp tim là 4s, tiến trình báo theo file).
+  const longSilence = silentFor >= RUN_STALE_MS;
+  // (b) Offscreen đã biến mất VÀ im lặng một lúc: crash/OOM.
+  const goneAndQuiet = offscreenState === 'gone' && silentFor >= 30_000;
+  if (!longSilence && !goneAndQuiet) return false;
+
+  const runId = currentRun.runId;
+  currentRun = null;
+  console.warn(
+    `[SAVER] lượt tải ${runId} không còn phản hồi ` +
+      `(im lặng ${Math.round(silentFor / 1000)}s, offscreen: ${offscreenState}) — đã mở khoá.`
+  );
+  broadcast({
+    action: 'saver:progress',
+    runId,
+    status: 'Lượt tải trước đã dừng đột ngột. Đã mở khoá — bạn có thể tải lại.',
+    done: 0,
+    total: 0,
+    finished: true,
+  });
+  return true;
+}
+
 /* ------------------------------------------------------------------ *
  * 3. ĐIỀU PHỐI TẢI XUỐNG
  * ------------------------------------------------------------------ */
@@ -377,8 +434,31 @@ function broadcast(message) {
 /**
  * Bắt đầu một lượt tải: đẩy danh sách file vào storage (tránh tràn message),
  * bật offscreen document rồi giao việc.
+ *
+ * LƯU Ý CHO NGƯỜI SỬA SAU — mọi tuỳ chọn mà UI gửi lên PHẢI được ghi vào
+ * `downloadQueue` ở dưới. Đã từng có bug: popup gửi `keepAllVersions`,
+ * `extractSources`, `domScanned` nhưng hàm này chỉ destructure một phần rồi ghi
+ * object mới, nên 3 tuỳ chọn đó bị nuốt mất; offscreen đọc lại với giá trị mặc
+ * định `false` nên tính năng "tái tạo mã nguồn gốc từ sourcemap" không bao giờ
+ * chạy dù người dùng đã tick. Nay có tools/validate-build.mjs kiểm tra lại việc này.
  */
-async function startDownload({ files, zipName, keepStructure, beautify, ignoreNoContent, saveAs = true, batchTimestamp, tabId = null }) {
+async function startDownload({
+  files,
+  zipName,
+  keepStructure,
+  beautify,
+  ignoreNoContent,
+  saveAs = true,
+  batchTimestamp,
+  tabId = null,
+  keepAllVersions = false,
+  extractSources = false,
+  maxFileMB = null,
+  domScanned = null,
+}) {
+  // Lượt trước có thể đã chết mà không ai dọn (offscreen crash) → mở khoá trước khi chặn
+  await releaseStaleRun();
+
   if (currentRun) {
     return { success: false, message: 'Đang có một lượt tải chạy. Vui lòng đợi.' };
   }
@@ -387,7 +467,15 @@ async function startDownload({ files, zipName, keepStructure, beautify, ignoreNo
   }
 
   const runId = `run_${Date.now()}`;
-  currentRun = { runId, startedAt: Date.now(), status: 'Chuẩn bị…', total: files.length, done: 0 };
+  currentRun = {
+    runId,
+    startedAt: Date.now(),
+    lastProgressAt: Date.now(),
+    status: 'Chuẩn bị…',
+    total: files.length,
+    done: 0,
+    bytes: 0,
+  };
 
   await chrome.storage.local.set({
     downloadQueue: {
@@ -402,6 +490,13 @@ async function startDownload({ files, zipName, keepStructure, beautify, ignoreNo
       batchTimestamp: batchTimestamp || null,
       // tabId để offscreen nhờ đọc blob từ đúng tab
       tabId,
+      // --- Các tuỳ chọn dưới đây từng bị nuốt mất (xem ghi chú ở đầu hàm) ---
+      keepAllVersions: !!keepAllVersions,
+      extractSources: !!extractSources,
+      // Giới hạn dung lượng mỗi file (MB); null/0 = không giới hạn
+      maxFileMB: Number.isFinite(Number(maxFileMB)) ? Number(maxFileMB) : null,
+      // Tài nguyên quét từ DOM, để capture report liệt kê được cả những URL chưa tải
+      domScanned: Array.isArray(domScanned) ? domScanned : null,
       queuedAt: Date.now(),
     },
   });
@@ -415,14 +510,16 @@ async function startDownload({ files, zipName, keepStructure, beautify, ignoreNo
   return { success: true, runId };
 }
 
-function updateRun(runId, status, done, total, finished) {
+function updateRun(runId, status, done, total, finished, bytes) {
   if (currentRun && currentRun.runId === runId) {
     currentRun.status = status;
+    currentRun.lastProgressAt = Date.now(); // nhịp tim: dùng để phát hiện lượt chết
     if (typeof done === 'number') currentRun.done = done;
     if (typeof total === 'number') currentRun.total = total;
+    if (typeof bytes === 'number') currentRun.bytes = bytes;
     if (finished) currentRun = null;
   }
-  broadcast({ action: 'saver:progress', runId, status, done, total, finished: !!finished });
+  broadcast({ action: 'saver:progress', runId, status, done, total, bytes, finished: !!finished });
 }
 
 /* ------------------------------------------------------------------ *
@@ -448,10 +545,12 @@ const handlers = {
    * Lấy CHI TIẾT một tài nguyên: request headers, response headers,
    * và (tuỳ chọn) body thật của response.
    *
-   * Cảnh báo: body lấy bằng fetch từ service worker — dùng cookie của
-   * extension chứ không phải cookie phiên của tab, nên tài nguyên cần
-   * đăng nhập có thể trả 403. Muốn chắc chắn có body, hãy để offscreen
-   * tải (offscreen dùng credentials: 'include').
+   * Về cookie: fetch ở đây dùng `credentials: 'include'` từ service worker, tức là
+   * vẫn đi kèm cookie của CHÍNH origin đích (kho cookie của Chrome là dùng chung),
+   * nhưng KHÔNG có Referer/session gắn với tab đang xem. Vì vậy tài nguyên sau
+   * đăng nhập hoặc chống hotlink có thể trả 403 ở đây — trường hợp đó hãy để
+   * offscreen tải (nó cũng dùng `credentials: 'include'` và có rule Referer qua
+   * declarativeNetRequest), hoặc bật nội dung từ panel DevTools.
    */
   'saver:getResourceDetail': async ({ tabId, url, withBody = false, maxBytes = 262144 }) => {
     const bucket = tabResources.get(tabId);
@@ -633,18 +732,61 @@ const handlers = {
 
   'saver:startDownload': startDownload,
 
-  'saver:getDownloadState': async () => ({
-    isDownloading: !!currentRun,
-    status: currentRun?.status || 'Sẵn sàng',
-    runId: currentRun?.runId || null,
-    done: currentRun?.done || 0,
-    total: currentRun?.total || 0,
-  }),
+  'saver:getDownloadState': async () => {
+    const staleCleared = await releaseStaleRun();
+    const alive = await hasOffscreenDocument(OFFSCREEN_PATH).catch(() => false);
+    return {
+      success: true,
+      isDownloading: !!currentRun,
+      status: currentRun?.status || 'Sẵn sàng',
+      runId: currentRun?.runId || null,
+      done: currentRun?.done || 0,
+      total: currentRun?.total || 0,
+      bytes: currentRun?.bytes || 0,
+      offscreenAlive: alive,
+      staleCleared,
+    };
+  },
 
-  /** offscreen báo tiến trình */
-  'saver:updateProgress': async ({ runId, status, done, total, finished }) => {
-    updateRun(runId, status, done, total, finished);
-    if (finished) await closeOffscreenDocument();
+  /**
+   * Huỷ lượt tải đang chạy (nút "Huỷ" ở popup).
+   *
+   * Vì sao cần: nếu một file treo (trước đây là treo vĩnh viễn), người dùng không có
+   * cách nào thoát ngoài việc gỡ extension. Nay chỉ cần cắt request đang treo ở
+   * offscreen rồi giải phóng trạng thái ở đây.
+   */
+  'saver:cancelDownload': async () => {
+    const runId = currentRun?.runId || null;
+    // Bảo offscreen cắt mọi request đang treo rồi để nhóm worker tự thoát
+    chrome.runtime.sendMessage({ action: 'saver:abortRun' }).catch(() => {});
+    currentRun = null;
+    broadcast({
+      action: 'saver:progress',
+      runId,
+      status: 'Đã huỷ lượt tải.',
+      done: 0,
+      total: 0,
+      finished: true,
+    });
+    // Lưới an toàn: nếu offscreen không tự đóng sau khi thoát thì đóng hộ nó.
+    // (Đóng ngay sẽ bỏ dở bước dọn OPFS của nó, nên chờ một nhịp.)
+    setTimeout(() => {
+      closeOffscreenDocument();
+    }, 8000);
+    return { success: true, runId };
+  },
+
+  /** offscreen báo tiến trình (kèm nhịp tim, xem updateRun) */
+  'saver:updateProgress': async ({ runId, status, done, total, finished, bytes }) => {
+    updateRun(runId, status, done, total, finished, bytes);
+    if (finished) {
+      // KHÔNG đóng offscreen ngay: blob URL của file zip thuộc về realm của nó, mà
+      // chrome.downloads.download mới chỉ BẮT ĐẦU đọc — đóng sớm là download hỏng.
+      // Nó cũng còn một hẹn giờ 15s để dọn thư mục tạm trong OPFS.
+      setTimeout(() => {
+        closeOffscreenDocument();
+      }, 30_000);
+    }
     return { success: true };
   },
 
@@ -783,5 +925,13 @@ function readBlobInPage(blobId) {
  * ------------------------------------------------------------------ */
 
 chrome.runtime.onInstalled.addListener(() => {
-  console.log('[SAVER] Save All Resources 3.0.0 — capture ngầm đã sẵn sàng.');
+  // Lấy version từ manifest, KHÔNG hardcode — tránh lệch như bản cũ (log ghi 3.0.0
+  // trong khi manifest đã 3.2.0).
+  let version = '?';
+  try {
+    version = chrome.runtime.getManifest().version;
+  } catch {
+    /* ignore */
+  }
+  console.log(`[SAVER] Save All Resources ${version} — capture ngầm đã sẵn sàng.`);
 });

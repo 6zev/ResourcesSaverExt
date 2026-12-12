@@ -308,6 +308,23 @@ body {
   accent-color: var(--primary);
 }
 
+/* Hàng có <select> (giới hạn dung lượng mỗi file) — chiếm trọn 2 cột */
+.opt-inline {
+  grid-column: 1 / -1;
+  gap: 8px;
+}
+
+.opt-inline select {
+  font-family: inherit;
+  font-size: 11.5px;
+  padding: 2px 4px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--fg);
+  cursor: pointer;
+}
+
 /* ---------- footer ---------- */
 .saver-footer {
   display: flex;
@@ -355,6 +372,22 @@ body {
 .btn-ghost:hover {
   border-color: var(--danger);
   color: var(--danger);
+}
+
+/* Nút Huỷ lượt tải — chỉ hiện khi đang tải (thuộc tính hidden) */
+.btn-danger {
+  background: var(--danger);
+  color: #fff;
+  font-weight: 700;
+}
+
+.btn-danger:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.btn-danger[hidden] {
+  display: none;
 }
 
 /* ---------- progress ---------- */

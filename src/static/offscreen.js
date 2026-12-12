@@ -8,17 +8,25 @@
  *
  * Luồng:
  *   1. Xin hàng đợi từ background (đi qua chrome.storage để tránh giới hạn message).
- *   2. Worker pool tải song song (mặc định 6 luồng), giữ cookie, tự đoán extension.
+ *   2. Worker pool tải song song (8 luồng), giữ cookie, tự đoán extension.
+ *      Mỗi file được tải qua `lib/download.js` — có trần thời gian, phát hiện server
+ *      treo giữa body và chặn file quá lớn; byte được GHI THẲNG xuống OPFS theo luồng
+ *      nên không giữ cả file trong RAM.
  *   3. Ghi từng file vào OPFS để giải phóng RAM.
  *   4. Nén zip bằng fflate (streaming), chèn timestamp vào tên file theo quy ước.
  *   5. Ghi zip vào OPFS -> tạo blob URL -> nhờ background gọi chrome.downloads.download.
+ *
+ * Vì sao không còn `res.arrayBuffer()`:
+ *   Bản trước đây gọi `fetchWithTimeout()` (xoá timer ngay khi header về) rồi
+ *   `await res.arrayBuffer()`. Khi server ngừng gửi giữa body, lời hứa đó treo VĨNH VIỄN:
+ *   tiến trình đứng ở 90-98% file, và vì `running` ở đây không bao giờ được giải phóng,
+ *   mọi lần tải lại đều bị từ chối. Xem lib/download.js và tools/test-download.mjs.
  */
 
 import {
   buildTimestamp,
   inferExtensionFromMime,
   inferExtensionFromBytes,
-  normalizeForPath,
   sanitizePath,
   sanitizeSegment,
   withOrdinal,
@@ -26,6 +34,7 @@ import {
   dedupeResources,
 } from './lib/naming.js';
 
+import { fetchToSink, isRetryableResult, formatBytes, sizeAwareTimeout } from './lib/download.js';
 import { buildCaptureReport, buildCaptureCsv } from './lib/capture-report.js';
 import { fetchAndExtractSources, extractSourcesFromMap } from './lib/sourcemap.js';
 
@@ -64,18 +73,37 @@ function createPlainAllocator() {
 }
 
 /**
- * Số luồng tải song song. 8 là điểm cân bằng tốt:
- * đủ nhanh cho trang vài nghìn file, mà không làm nghẽn kết nối
- * hay khiến server chặn (issue upstream #47 từng crash vì zip in-memory,
- * nhưng giới hạn thật nằm ở RAM chứ không phải số luồng — ta ghi OPFS nên thoải mái).
+ * Số luồng tải song song. 8 là điểm cân bằng tốt: đủ nhanh cho trang vài nghìn file,
+ * mà không làm nghẽn kết nối hay khiến server chặn.
  */
 const MAX_CONCURRENT = 8;
-const PER_FILE_TIMEOUT_MS = 45000;
-/** Số lần thử lại khi tải lỗi tạm thời (mạng chập, 429, 5xx) */
+/**
+ * Trần thời gian TỐI THIỂU cho MỘT file (file nhỏ cũng phải có đủ thời gian nối +
+ * tải xong), tính cả header lẫn toàn bộ body. Trần THẬT được suy ra theo
+ * Content-Length qua sizeAwareTimeout() — xem lib/download.js.
+ */
+const PER_FILE_TIMEOUT_MS = 45_000;
+/** Trần thời gian TỐI ĐA cho một file rất lớn (media vài trăm MB trên mạng chậm) */
+const PER_FILE_MAX_TIMEOUT_MS = 600_000;
+/** Server không gửi thêm byte nào trong bao lâu thì coi như treo (bơm lại mỗi chunk) */
+const STALL_TIMEOUT_MS = 15_000;
+/** Số lần thử lại tối đa cho lỗi TẠM THỜI (5xx/429/mạng chập) */
 const MAX_RETRIES = 2;
+/** Thử lại tối đa khi bị treo/hết thời gian (ngắn hơn, vì mỗi lượt đã tốn 60s) */
+const MAX_RETRIES_ON_STALL = 1;
 const RETRY_DELAY_MS = 600;
+/** File nhỏ hơn ngưỡng này và là văn bản thì mới làm đẹp được (đọc lại từ OPFS) */
+const BEAUTIFY_MAX_BYTES = 5 * 1024 * 1024;
+/** Số byte đầu dùng để đoán phần mở rộng (magic bytes) trước khi mở file OPFS */
+const SNIFF_BYTES = 4096;
+/** Giới hạn dung lượng mỗi file, tính bằng MB (0 = không giới hạn) */
+const DEFAULT_MAX_FILE_MB = 512;
+/** Nhịp tim gửi về background để nó phát hiện offscreen đã chết */
+const HEARTBEAT_MS = 4000;
 
 let running = false;
+/** Lượt tải đang chạy: { controller, cancelled } — dùng cho nút Huỷ */
+let activeRun = null;
 
 const fflateLib = () => {
   const lib = self.fflate || (typeof window !== 'undefined' ? window.fflate : null);
@@ -83,78 +111,11 @@ const fflateLib = () => {
   return lib;
 };
 
-function report(runId, status, done, total, finished = false) {
-  chrome.runtime.sendMessage({ action: 'saver:updateProgress', runId, status, done, total, finished }).catch(() => {});
-}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function fetchWithTimeout(url, options, timeoutMs) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    return await fetch(url, { ...options, signal: controller.signal });
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-/**
- * Tải một tài nguyên và trả về Uint8Array + metadata đã bổ sung.
- *
- * Có thử lại với backoff cho lỗi TẠM THỜI (mạng chập, 429, 5xx, timeout).
- * Không thử lại với lỗi vĩnh viễn (404, 403, 401…) vì chỉ tốn thời gian.
- */
-const RETRYABLE_STATUS = new Set([408, 425, 429, 500, 502, 503, 504, 522, 524]);
-
-function isRetryable(err) {
-  if (err?.name === 'AbortError') return true; // timeout
-  if (typeof err?.status === 'number') return RETRYABLE_STATUS.has(err.status);
-  // Lỗi mạng (TypeError: Failed to fetch) cũng đáng thử lại
-  return /network|failed to fetch|load failed/i.test(String(err?.message || ''));
-}
-
-async function attemptFetch(file, timeoutMs) {
-  const res = await fetchWithTimeout(
-    file.url,
-    { credentials: 'include', redirect: 'follow', cache: 'force-cache' },
-    timeoutMs
-  );
-
-  if (!res.ok) {
-    const err = new Error(`HTTP ${res.status} ${res.statusText}`);
-    err.status = res.status;
-    throw err;
-  }
-
-  const buf = new Uint8Array(await res.arrayBuffer());
-  const contentType = res.headers.get('content-type') || '';
-
-  // Bổ sung extension nếu tên file không có đuôi
-  let filename = sanitizeSegment(file.filename || '');
-  const hasExt = /\.[A-Za-z0-9]{1,6}$/.test(filename) && !/^\.[^.]/.test(filename);
-  if (!hasExt) {
-    const ext = inferExtensionFromMime(contentType) || inferExtensionFromBytes(buf);
-    if (ext) filename = `${filename || 'file'}.${ext}`;
-  }
-
-  return { bytes: buf, filename, contentType, status: res.status, retries: 0 };
-}
-
-async function downloadOne(file, timeoutMs) {
-  let lastErr;
-  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-    try {
-      const result = await attemptFetch(file, timeoutMs);
-      result.retries = attempt;
-      return result;
-    } catch (err) {
-      lastErr = err;
-      if (attempt === MAX_RETRIES || !isRetryable(err)) throw err;
-      // Backoff tuyến tính nhẹ, tránh dồn dập vào server
-      await new Promise((r) => setTimeout(r, RETRY_DELAY_MS * (attempt + 1)));
-    }
-  }
-  throw lastErr;
-}
+/* ------------------------------------------------------------------ *
+ * Làm đẹp mã nguồn (không kéo Prettier vào offscreen)
+ * ------------------------------------------------------------------ */
 
 /**
  * Làm đẹp nhẹ nhàng cho HTML/CSS/JS/JSON mà không cần kéo cả Prettier vào offscreen
@@ -313,23 +274,388 @@ function beautifyHtml(src) {
   return out.replace(/\n{3,}/g, '\n\n').trim();
 }
 
+/* ------------------------------------------------------------------ *
+ * Tải một file: LUỒNG -> OPFS
+ * ------------------------------------------------------------------ */
+
+/** Ghép các mẩu đã hứng để đoán phần mở rộng */
+function concatSniff(parts, total) {
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const p of parts) {
+    out.set(p, offset);
+    offset += p.length;
+  }
+  return out;
+}
+
+/** Mở (và tạo) file trong OPFS theo đường dẫn tương đối */
+async function openOpfsFile(tempDir, dirPath, name) {
+  let dir = tempDir;
+  for (const part of sanitizePath(dirPath).split('/').filter(Boolean)) {
+    dir = await dir.getDirectoryHandle(part, { create: true });
+  }
+  const handle = await dir.getFileHandle(name, { create: true });
+  const writable = await handle.createWritable();
+  return { dir, handle, writable };
+}
+
+/** Xoá file dở trong OPFS (nuốt lỗi — file có thể chưa từng được tạo) */
+async function removeQuietly(dir, name) {
+  if (!dir || !name) return;
+  try {
+    await dir.removeEntry(name);
+  } catch {
+    /* ignore */
+  }
+}
+
+/**
+ * Tài nguyên KHÔNG tải bằng mạng được: nội dung panel DevTools đã có sẵn trong
+ * bộ nhớ (`inline`), hoặc `blob:` do trang tự tạo (phải nhờ background đọc qua hook
+ * ở MAIN world vì blob gắn với realm của tab, không fetch lại được).
+ *
+ * Không thử lại: nguồn đã ở ngoài tầm kiểm soát của mạng.
+ */
+async function attemptLocalFile(file, tempDir, opt) {
+  const { keepStructure, preferred } = opt;
+  const dirPath = keepStructure && file.path ? file.path.replace(/\/[^/]*$/, '') : '';
+
+  let bytes = null;
+  let contentType = '';
+  let nameHint = file.filename || '';
+  let fromMemory = false;
+  let fromBlobHook = false;
+
+  try {
+    if (typeof file.inline === 'string' && file.inline.length) {
+      if (file.inlineEncoding === 'base64') {
+        const bin = atob(file.inline);
+        bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      } else {
+        bytes = new TextEncoder().encode(file.inline);
+      }
+      fromMemory = true;
+    } else {
+      let res;
+      try {
+        res = await chrome.runtime.sendMessage({
+          action: 'saver:readBlob',
+          tabId: opt.blobTabId,
+          blobId: file.blobId || String(file.url).split('/').pop(),
+          // Giới hạn đúng frame đã liệt kê blob, tránh đọc nhầm blob của iframe
+          frameId: file.frameId ?? null,
+        });
+      } catch (err) {
+        const wrapped = new Error(`không gọi được cầu nối blob: ${err?.message || err}`);
+        wrapped.isBlobError = true;
+        throw wrapped;
+      }
+
+      // Dùng `== null` chứ không `!res.base64`: blob 0 byte có base64 là chuỗi rỗng
+      // và vẫn là nội dung HỢP LỆ.
+      if (!res?.success || res.base64 == null) {
+        const err = new Error(res?.message || 'không đọc được nội dung blob');
+        err.isBlobError = true;
+        throw err;
+      }
+
+      const bin = atob(res.base64);
+      bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      contentType = res.type || '';
+      if (res.name) nameHint = res.name;
+      fromBlobHook = true;
+      if (res.ext && !/\.[A-Za-z0-9]{1,6}$/.test(nameHint)) nameHint = `${nameHint}.${res.ext}`;
+    }
+  } catch (err) {
+    const message = String(err?.message || err);
+    return {
+      ok: false,
+      bytes: 0,
+      allocated: null,
+      failure: {
+        ok: false,
+        cancelled: false,
+        tooLarge: false,
+        error: message,
+        reason: err?.isBlobError ? `Không đọc được blob: ${message}` : message,
+      },
+    };
+  }
+
+  let name = sanitizeSegment(nameHint || 'file');
+  const hasExt = /\.[A-Za-z0-9]{1,6}$/.test(name) && !/^\.[^.]/.test(name);
+  if (!hasExt) {
+    const ext = inferExtensionFromMime(contentType) || inferExtensionFromBytes(bytes);
+    if (ext) name = `${name || 'file'}.${ext}`;
+  }
+
+  const allocated = preferred || opt.allocate({ dir: dirPath, filename: name });
+  let opened = null;
+  try {
+    opened = await openOpfsFile(tempDir, allocated.dir, allocated.name);
+    if (bytes.length) await opened.writable.write(bytes);
+    await opened.writable.close();
+    return {
+      ok: true,
+      bytes: bytes.length,
+      name: allocated.name,
+      dir: allocated.dir,
+      path: allocated.path,
+      handle: opened.handle,
+      dirHandle: opened.dir,
+      mime: contentType,
+      status: 200,
+      retries: 0,
+      fromMemory,
+      fromBlobHook,
+    };
+  } catch (err) {
+    const message = String(err?.message || err);
+    await removeQuietly(opened?.dir, allocated.name);
+    return {
+      ok: false,
+      bytes: 0,
+      allocated,
+      failure: { ok: false, cancelled: false, tooLarge: false, error: message, reason: `Lỗi ghi OPFS: ${message}` },
+    };
+  }
+}
+
+/**
+ * MỘT lượt tải một file (không thử lại — việc thử lại do fetchFile lo).
+ *
+ * Byte được ghi xuống OPFS ngay khi về tới, nên RAM chỉ giữ tối đa vài KB đầu
+ * (để đoán phần mở rộng) thay vì cả file — đây là điều kiện để tải được media
+ * vài trăm MB mà không làm nổ bộ nhớ của tab.
+ */
+async function attemptDownload(file, tempDir, opt) {
+  const { keepStructure, maxBytes, run, preferred } = opt;
+
+  const dirPath = keepStructure && file.path ? file.path.replace(/\/[^/]*$/, '') : '';
+  let contentType = '';
+  let dir = null;
+  let handle = null;
+  let writable = null;
+  let allocated = preferred || null;
+  let written = 0;
+  let sniffParts = [];
+  let sniffLen = 0;
+
+  /** Mở file OPFS ngay khi biết đủ thông tin (hoặc khi hết luồng) */
+  const ensureOpen = async () => {
+    if (writable) return;
+    let name = sanitizeSegment(file.filename || '');
+    const hasExt = /\.[A-Za-z0-9]{1,6}$/.test(name) && !/^\.[^.]/.test(name);
+    if (!hasExt) {
+      const ext = inferExtensionFromMime(contentType) || inferExtensionFromBytes(concatSniff(sniffParts, sniffLen));
+      if (ext) name = `${name || 'file'}.${ext}`;
+    }
+    if (allocated) {
+      // Thử lại sau khi hỏng dở: dùng lại đúng tên cũ (file dở đã bị xoá khỏi OPFS),
+      // nhờ vậy tên file trong zip không bị đánh số _2 vô cớ chỉ vì một lần mạng chập.
+    } else {
+      allocated = opt.allocate({ dir: dirPath, filename: name });
+    }
+    const opened = await openOpfsFile(tempDir, allocated.dir, allocated.name);
+    dir = opened.dir;
+    handle = opened.handle;
+    writable = opened.writable;
+    if (sniffLen) {
+      await writable.write(concatSniff(sniffParts, sniffLen));
+      written += sniffLen;
+      sniffParts = [];
+      sniffLen = 0;
+    }
+  };
+
+  const onChunk = async (chunk) => {
+    if (!writable && sniffLen < SNIFF_BYTES) {
+      sniffParts.push(chunk);
+      sniffLen += chunk.length;
+      if (sniffLen < SNIFF_BYTES) return; // còn chờ thêm để đoán đuôi
+      await ensureOpen();
+      return;
+    }
+    await ensureOpen();
+    await writable.write(chunk);
+    written += chunk.length;
+  };
+
+  const result = await fetchToSink(file.url, {
+    // Trần thời gian suy ra từ Content-Length: file 5 MB có ~64s, file 300 MB có
+    // ~10 phút, còn server không khai báo độ dài thì 3 phút + lưới stall 15s.
+    totalTimeoutMs: (contentLength) => sizeAwareTimeout(contentLength, PER_FILE_TIMEOUT_MS, PER_FILE_MAX_TIMEOUT_MS),
+    stallTimeoutMs: STALL_TIMEOUT_MS,
+    maxBytes,
+    maxContentLength: maxBytes,
+    signal: run.controller.signal,
+    onStart: (info) => {
+      contentType = info.contentType || '';
+    },
+    onChunk,
+  });
+
+  // Hết luồng mà file chưa được mở (file rất nhỏ) -> mở và ghi nốt
+  if (result.ok && !writable && sniffLen) await ensureOpen();
+
+  if (!result.ok) {
+    if (writable) {
+      try {
+        await writable.close();
+      } catch {
+        /* ignore */
+      }
+      await removeQuietly(dir, allocated?.name);
+    }
+    return { ok: false, failure: result, allocated, bytes: written };
+  }
+
+  if (writable) {
+    try {
+      await writable.close();
+    } catch (err) {
+      return {
+        ok: false,
+        failure: { ...result, ok: false, error: `không ghi được vào OPFS: ${err?.message || err}`, reason: 'lỗi ghi OPFS' },
+        allocated,
+        bytes: written,
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    bytes: written,
+    name: allocated?.name || 'file',
+    dir: allocated?.dir || '',
+    path: allocated?.path || allocated?.name || 'file',
+    handle,
+    dirHandle: dir,
+    mime: contentType,
+    status: result.status,
+  };
+}
+
+/** Số lần được phép thử lại cho một kiểu lỗi */
+function retryBudget(failure) {
+  if (!failure) return 0;
+  if (failure.cancelled || failure.tooLarge) return 0; // vô nghĩa, chỉ tốn thời gian
+  if (failure.stalled || failure.timedOut) return MAX_RETRIES_ON_STALL;
+  return isRetryableResult(failure) ? MAX_RETRIES : 0;
+}
+
+/**
+ * Tài nguyên này lấy từ bộ nhớ (panel DevTools) hay từ cầu nối blob, thay vì tải mạng?
+ */
+function isLocalResource(file) {
+  if (typeof file?.inline === 'string' && file.inline.length) return true;
+  if (file?.isBlob) return true;
+  return String(file?.url || '').startsWith('blob:');
+}
+
+/** Tải một file kèm thử lại có backoff; luôn kết thúc (không bao giờ treo) */
+async function fetchFile(file, tempDir, opt) {
+  // Nguồn tại chỗ (inline / blob) không có gì để thử lại
+  if (isLocalResource(file)) return attemptLocalFile(file, tempDir, opt);
+
+  let last = null;
+  let preferred = null;
+  for (let attempt = 0; ; attempt++) {
+    const outcome = await attemptDownload(file, tempDir, { ...opt, preferred });
+    if (outcome.ok) {
+      outcome.retries = attempt;
+      return outcome;
+    }
+    last = outcome;
+    preferred = outcome.allocated || preferred; // giữ tên đã cấp để không sinh ra _2 vô cớ
+    if (attempt >= retryBudget(outcome.failure)) return outcome;
+    await sleep(RETRY_DELAY_MS * (attempt + 1));
+  }
+}
+
+/* ------------------------------------------------------------------ *
+ * Lượt tải
+ * ------------------------------------------------------------------ */
+
 async function handleBackgroundDownload(runId) {
   if (running) {
-    report(runId, 'Đang có một lượt tải khác chạy.', 0, 0, true);
+    // KHÔNG gửi finished:true ở đây — nếu gửi, background sẽ tưởng lượt đang chạy đã
+    // xong, mở khoá UI và đóng offscreen ngay giữa chừng.
+    chrome.runtime
+      .sendMessage({
+        action: 'saver:updateProgress',
+        runId,
+        status: 'Đang có một lượt tải khác chạy.',
+        done: 0,
+        total: 0,
+        finished: false,
+      })
+      .catch(() => {});
     return;
   }
   running = true;
 
+  const run = { controller: new AbortController(), cancelled: false };
+  activeRun = run;
+
   let tempDirName = null;
+  let zipFileName = null;
   const opfsRoot = await navigator.storage.getDirectory();
+
+  /* ---- Báo tiến trình + nhịp tim ----
+   * Nhịp tim 4s giúp background phát hiện offscreen đã chết (OOM, bị đóng) mà đặt
+   * lại trạng thái, nhờ đó lần tải sau KHÔNG bị chặn bởi "đang có lượt tải chạy". */
+  let lastStatus = 'Chuẩn bị…';
+  let lastDone = 0;
+  let lastTotal = 0;
+  let totalBytes = 0;
+  const report = (status, done = lastDone, total = lastTotal, finished = false) => {
+    lastStatus = status;
+    lastDone = done;
+    lastTotal = total;
+    chrome.runtime
+      .sendMessage({
+        action: 'saver:updateProgress',
+        runId,
+        status,
+        done,
+        total,
+        bytes: totalBytes,
+        finished,
+      })
+      .catch(() => {});
+  };
+  const heartbeat = setInterval(() => report(lastStatus), HEARTBEAT_MS);
 
   try {
     const storage = await chrome.runtime.sendMessage({ action: 'saver:getStorageData' });
     const payload = storage?.payload;
     if (!payload?.files?.length) throw new Error('Hàng đợi rỗng — không có gì để tải.');
 
-    const { files: rawFiles, zipName, keepStructure, beautify, ignoreNoContent, saveAs, batchTimestamp: givenStamp, queuedAt, domScanned, keepAllVersions = false, extractSources = false, tabId: blobTabId = null } = payload;
+    const {
+      files: rawFiles,
+      zipName,
+      keepStructure,
+      beautify,
+      ignoreNoContent,
+      saveAs,
+      batchTimestamp: givenStamp,
+      queuedAt,
+      domScanned,
+      keepAllVersions = false,
+      extractSources = false,
+      tabId: blobTabId = null,
+      maxFileMB: rawMaxFileMB,
+    } = payload;
     if (!rawFiles?.length) throw new Error('Hàng đợi rỗng — không có gì để tải.');
+
+    // Giới hạn dung lượng mỗi file (0 hoặc không hợp lệ = không giới hạn)
+    const parsedMaxFileMB = Number(rawMaxFileMB);
+    const maxFileMB = Number.isFinite(parsedMaxFileMB) ? parsedMaxFileMB : DEFAULT_MAX_FILE_MB;
+    const maxBytes = maxFileMB > 0 ? maxFileMB * 1024 * 1024 : Infinity;
 
     // Khử trùng theo URL canonical (issue upstream #66: zip đầy file trùng lặp).
     // Mặc định gộp; đặt keepAllVersions=true nếu muốn giữ mọi phiên bản (?v=1, ?v=2…).
@@ -348,13 +674,13 @@ async function handleBackgroundDownload(runId) {
     const finalZipName = `${label}_${batchTimestamp}.zip`;
 
     const total = files.length;
-    const MAX_BYTES_PER_FILE = 512 * 1024 * 1024;
 
     tempDirName = await allocateTempDir();
     const tempDir = await opfsRoot.getDirectoryHandle(tempDirName, { create: true });
 
     /* ---------------- GIAI ĐOẠN 1: tải song song vào OPFS ---------------- */
-    report(runId, `Giai đoạn 1/3: tải ${total} file (${MAX_CONCURRENT} luồng)…`, 0, total);
+    const limitNote = maxBytes === Infinity ? 'không giới hạn' : `${maxFileMB} MB/file`;
+    report(`Giai đoạn 1/3: tải ${total} file (${MAX_CONCURRENT} luồng, tối đa ${limitNote})…`, 0, total);
 
     const results = new Array(total).fill(null);
     const errors = [];
@@ -364,171 +690,103 @@ async function handleBackgroundDownload(runId) {
     let finishedCount = 0;
     const runStartedAt = Date.now();
 
-    async function writeToOpfs(dirPath, name, bytes) {
-      let dir = tempDir;
-      for (const part of sanitizePath(dirPath).split('/').filter(Boolean)) {
-        dir = await dir.getDirectoryHandle(part, { create: true });
-      }
-      const handle = await dir.getFileHandle(name, { create: true });
-      const writable = await handle.createWritable();
-      await writable.write(bytes);
-      await writable.close();
-      return { dir, handle };
-    }
-
-    /**
-     * Nếu panel DevTools đã có sẵn nội dung trong bộ nhớ thì dùng luôn,
-     * tránh tải lại; nếu không thì fetch từ mạng.
-     */
-    async function resolveContent(file) {
-      if (typeof file.inline === 'string' && file.inline.length && !file.inlineEncoding) {
-        const bytes = new TextEncoder().encode(file.inline);
-        return { bytes, filename: file.filename, contentType: '', status: 200, fromMemory: true };
-      }
-      if (typeof file.inline === 'string' && file.inlineEncoding === 'base64') {
-        const bin = atob(file.inline);
-        const bytes = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-        return { bytes, filename: file.filename, contentType: '', status: 200, fromMemory: true };
-      }
-
-      // Blob URL: KHÔNG fetch được từ đây (blob gắn với realm của tab).
-      // Phải nhờ background gọi content.js đọc qua hook ở MAIN world.
-      if (file.isBlob || String(file.url || '').startsWith('blob:')) {
-        return resolveBlobContent(file);
-      }
-
-      return downloadOne(file, PER_FILE_TIMEOUT_MS);
-    }
-
-    /**
-     * Lấy nội dung blob qua cầu nối background -> content.js -> MAIN world.
-     * Trả về cùng hình dạng với downloadOne() để phần còn lại không cần biết.
-     */
-    async function resolveBlobContent(file) {
-      let res;
-      try {
-        res = await chrome.runtime.sendMessage({
-          action: 'saver:readBlob',
-          tabId: blobTabId,
-          blobId: file.blobId || String(file.url).split('/').pop(),
-          // Giới hạn đúng frame đã liệt kê blob, tránh đọc nhầm blob của iframe
-          frameId: file.frameId ?? null,
-        });
-      } catch (err) {
-        // sendMessage có thể reject (tab đã đóng, không có receiver...).
-        // Phải gắn cờ ở đây nữa, nếu không capture report phân loại nhầm
-        // thành lỗi mạng chung thay vì lỗi đọc blob.
-        const wrapped = new Error(`không gọi được cầu nối blob: ${err?.message || err}`);
-        wrapped.isBlobError = true;
-        throw wrapped;
-      }
-
-      // Dùng `== null` chứ không `!res.base64`: blob 0 byte có base64 là chuỗi rỗng
-      // và vẫn là nội dung HỢP LỆ.
-      if (!res?.success || res.base64 == null) {
-        const err = new Error(res?.message || 'không đọc được nội dung blob');
-        err.isBlobError = true;
-        throw err;
-      }
-
-      const bin = atob(res.base64);
-      const bytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-
-      // Tên file: ưu tiên tên gốc của File, rồi ghép đuôi từ MIME
-      let filename = sanitizeSegment(res.name || file.filename || 'blob');
-      if (!/\.[A-Za-z0-9]{1,6}$/.test(filename) && res.ext) filename = `${filename}.${res.ext}`;
-
-      return {
-        bytes,
-        filename,
-        contentType: res.type || '',
-        status: 200,
-        fromBlobHook: true,
-        blobRevoked: !!res.revoked,
-      };
-    }
-
     async function worker() {
-      while (cursor < total) {
+      while (cursor < total && !run.cancelled) {
         const index = cursor++;
         const file = files[index];
         try {
-          const dl = await resolveContent(file);
+          const outcome = await fetchFile(file, tempDir, {
+            keepStructure,
+            maxBytes,
+            run,
+            allocate,
+            blobTabId,
+          });
 
-          if (ignoreNoContent && dl.bytes.length === 0) {
-            skipped.push({ url: file.url, reason: 'File rỗng (0 byte) và đã bật "Bỏ qua file rỗng"' });
+          if (!outcome.ok) {
+            const failure = outcome.failure || {};
+            const reason = failure.reason || failure.error || 'lỗi không rõ';
+            if (failure.tooLarge) {
+              skipped.push({ url: file.url, reason: `Quá lớn: ${reason}` });
+              results[index] = { status: 'too-large', url: file.url, bytes: outcome.bytes };
+            } else if (failure.cancelled) {
+              skipped.push({ url: file.url, reason: 'Đã huỷ theo yêu cầu' });
+              results[index] = { status: 'cancelled', url: file.url };
+            } else {
+              errors.push({ url: file.url, reason, at: new Date().toISOString() });
+              results[index] = { status: 'error', url: file.url };
+            }
+            continue;
+          }
+
+          if (!outcome.bytes) {
+            if (ignoreNoContent) {
+              skipped.push({ url: file.url, reason: 'File rỗng (0 byte) và đã bật "Bỏ qua file rỗng"' });
+            }
             results[index] = { status: 'no-content', url: file.url };
-            continue;
-          }
-          if (dl.bytes.length > MAX_BYTES_PER_FILE) {
-            skipped.push({
-              url: file.url,
-              reason: `Quá lớn: ${(dl.bytes.length / 1024 / 1024).toFixed(1)} MB (giới hạn ${MAX_BYTES_PER_FILE / 1024 / 1024} MB)`,
-            });
-            results[index] = { status: 'too-large', url: file.url, bytes: dl.bytes.length };
+            // Dọn file rỗng khỏi OPFS để zip không chứa rác
+            await removeQuietly(outcome.dirHandle, outcome.name);
             continue;
           }
 
-          // Làm đẹp file text nhỏ nếu người dùng bật tuỳ chọn
-          if (beautify && dl.bytes.length > 0 && dl.bytes.length < 5 * 1024 * 1024) {
+          // Làm đẹp file text nhỏ: đọc lại từ OPFS rồi ghi đè (không giữ file trong RAM)
+          if (beautify && outcome.bytes < BEAUTIFY_MAX_BYTES) {
             const isTexty =
-              /^(text|application\/(json|javascript|xml|manifest))/i.test(dl.contentType || '') ||
-              /\.(js|mjs|css|html|htm|json|xml|svg|txt)$/i.test(dl.filename || '');
+              /^(text|application\/(json|javascript|xml|manifest))/i.test(outcome.mime || '') ||
+              /\.(js|mjs|css|html|htm|json|xml|svg|txt)$/i.test(outcome.name || '');
             if (isTexty) {
-              const original = new TextDecoder('utf-8', { fatal: false }).decode(dl.bytes);
-              const pretty = beautifyContent(original, dl.filename);
-              if (pretty && pretty !== original) dl.bytes = new TextEncoder().encode(pretty);
+              try {
+                const f = await outcome.handle.getFile();
+                const original = await f.text();
+                const pretty = beautifyContent(original, outcome.name);
+                if (pretty && pretty !== original) {
+                  const w = await outcome.handle.createWritable();
+                  await w.write(new TextEncoder().encode(pretty));
+                  await w.close();
+                  outcome.bytes = pretty.length;
+                }
+              } catch (err) {
+                console.warn('[SAVER] beautify lỗi (bỏ qua):', outcome.name, err?.message);
+              }
             }
           }
 
-          // Tên file cuối cùng: ưu tiên tên đã được bổ sung extension ở downloadOne()
-          // (file.filename gốc có thể thiếu đuôi, vd "/img/logo" -> "logo.png")
-          const resolvedName = sanitizeSegment(dl.filename || file.filename || 'file');
-
-          // Quyết định thư mục lưu: giữ cấu trúc gốc hay dồn phẳng
-          let dirPath = '';
-          if (keepStructure && file.path) {
-            dirPath = file.path.replace(/\/[^/]*$/, '');
-          }
-          const nameSeed = resolvedName;
-
-          const allocated = allocate({ dir: dirPath, filename: nameSeed, capturedAt: file.capturedAt });
-          const { handle } = await writeToOpfs(allocated.dir, allocated.name, dl.bytes);
-
+          totalBytes += outcome.bytes;
           results[index] = {
             status: 'ok',
             url: file.url,
-            dir: allocated.dir,
-            name: allocated.name,
-            path: allocated.path,
-            bytes: dl.bytes.length,
-            mime: dl.contentType,
-            handle,
+            dir: outcome.dir,
+            name: outcome.name,
+            path: outcome.path,
+            bytes: outcome.bytes,
+            mime: outcome.mime,
+            handle: outcome.handle,
             source: file.source || 'webRequest',
             statusCode: file.statusCode ?? null,
             type: file.type || null,
-            fromMemory: !!dl.fromMemory,
-            fromBlobHook: !!dl.fromBlobHook,
-            retries: dl.retries || 0,
+            fromMemory: !!outcome.fromMemory,
+            fromBlobHook: !!outcome.fromBlobHook,
+            retries: outcome.retries || 0,
             requestHeaders: file.requestHeaders || null,
             responseHeaders: file.responseHeaders || null,
             ip: file.ip || null,
             capturedAt: file.capturedAt || null,
           };
         } catch (err) {
-          const reason = err?.name === 'AbortError' ? `Timeout sau ${PER_FILE_TIMEOUT_MS / 1000}s` : String(err?.message || err);
           errors.push({
             url: file.url,
-            reason,
+            reason: String(err?.message || err),
             at: new Date().toISOString(),
           });
           results[index] = { status: 'error', url: file.url };
         } finally {
           finishedCount++;
           if (finishedCount % 3 === 0 || finishedCount === total) {
-            report(runId, `Giai đoạn 1/3: tải ${finishedCount}/${total}…`, finishedCount, total);
+            report(
+              `Giai đoạn 1/3: tải ${finishedCount}/${total} (${formatBytes(totalBytes)})…`,
+              finishedCount,
+              total
+            );
           }
         }
       }
@@ -536,16 +794,19 @@ async function handleBackgroundDownload(runId) {
 
     await Promise.all(Array.from({ length: Math.min(MAX_CONCURRENT, total) }, worker));
 
+    if (run.cancelled) throw new Error('Đã huỷ theo yêu cầu.');
+
     const okItems = results.filter((r) => r && r.status === 'ok');
     if (!okItems.length) {
-      throw new Error(`Tất cả ${total} tài nguyên đều tải thất bại. Xem error.log trong zip (nếu có).`);
+      const failedNote = errors.length ? ` Xem error.log trong zip (nếu có).` : '';
+      throw new Error(`Tất cả ${total} tài nguyên đều tải thất bại.${failedNote}`);
     }
 
     /* ---------------- GIAI ĐOẠN 2: nén zip ---------------- */
-    report(runId, `Giai đoạn 2/3: nén ${okItems.length} file…`, okItems.length, okItems.length);
+    report(`Giai đoạn 2/3: nén ${okItems.length} file (${formatBytes(totalBytes)})…`, okItems.length, okItems.length);
 
     const { Zip, ZipPassThrough } = fflateLib();
-    const zipFileName = `__build_${batchTimestamp}.zip`;
+    zipFileName = `__build_${batchTimestamp}.zip`;
     const zipHandle = await opfsRoot.getFileHandle(zipFileName, { create: true });
     const zipWritable = await zipHandle.createWritable();
 
@@ -579,6 +840,7 @@ async function handleBackgroundDownload(runId) {
         capturedAt: batchTimestamp,
         pageUrl: files[0]?.pageUrl || '',
         keepStructure: !!keepStructure,
+        maxFileMB,
         totalRequested: total,
         totalPacked: okItems.length,
         totalFailed: errors.length,
@@ -591,7 +853,8 @@ async function handleBackgroundDownload(runId) {
     zip.add(manifestEntry);
     manifestEntry.push(manifestBytes, true);
 
-    for (const item of okItems) {
+    for (let i = 0; i < okItems.length; i++) {
+      const item = okItems[i];
       const fileHandle = await item.handle.getFile();
       const entry = new ZipPassThrough(item.path);
       zip.add(entry);
@@ -607,6 +870,13 @@ async function handleBackgroundDownload(runId) {
         await writeChain;
       }
       await writeChain;
+
+      // Báo tiến trình theo SỐ FILE (không chỉ theo đồng hồ): giai đoạn nén một zip
+      // vài GB có thể chạy lâu hơn nhịp tim, mà tin nhắn theo sự kiện thì không bị
+      // Chrome hãm tiết lưu như setTimeout ở trang ẩn.
+      if (i % 25 === 0 || i === okItems.length - 1) {
+        report(`Giai đoạn 2/3: nén ${i + 1}/${okItems.length} file…`, okItems.length, okItems.length);
+      }
     }
 
     /* ---------------- Tái tạo mã nguồn gốc từ sourcemap ---------------- *
@@ -619,7 +889,7 @@ async function handleBackgroundDownload(runId) {
     if (extractSources) {
       const mapItems = okItems.filter((it) => /\.map$/i.test(it.path || ''));
       if (mapItems.length) {
-        report(runId, `Tái tạo mã nguồn từ ${mapItems.length} sourcemap…`, okItems.length, okItems.length);
+        report(`Tái tạo mã nguồn từ ${mapItems.length} sourcemap…`, okItems.length, okItems.length);
 
         // Tập đường dẫn đã dùng trong zip, gồm cả entry bundle chính. Phải ở ngoài
         // vòng lặp map: nếu hai bundle khác nhau cùng thư mục và cùng có map, mỗi map
@@ -736,7 +1006,7 @@ async function handleBackgroundDownload(runId) {
       skipped,
       errors,
       domResources: domScanned || [],
-      options: { keepStructure, beautify, ignoreNoContent, saveAs, extractSources },
+      options: { keepStructure, beautify, ignoreNoContent, saveAs, extractSources, maxFileMB, keepAllVersions },
       sourceStats,
       zipName: finalZipName,
       batchTimestamp,
@@ -764,7 +1034,7 @@ async function handleBackgroundDownload(runId) {
     await writeChain;
 
     /* ---------------- GIAI ĐOẠN 3: xuất file ---------------- */
-    report(runId, 'Giai đoạn 3/3: xuất file zip…', okItems.length, okItems.length);
+    report('Giai đoạn 3/3: xuất file zip…', okItems.length, okItems.length);
 
     const builtFile = await zipHandle.getFile();
     const blobUrl = URL.createObjectURL(builtFile);
@@ -778,7 +1048,7 @@ async function handleBackgroundDownload(runId) {
 
     if (!res?.success) throw new Error(`Không ghi được file: ${res?.message || 'unknown error'}`);
 
-    report(runId, `Hoàn tất: ${finalZipName} (${okItems.length}/${total} file)`, total, total, true);
+    report(`Hoàn tất: ${finalZipName} (${okItems.length}/${total} file · ${formatBytes(totalBytes)})`, total, total, true);
 
     // Dọn dẹp OPFS sau khi Chrome đã kịp đọc xong blob
     setTimeout(async () => {
@@ -792,14 +1062,30 @@ async function handleBackgroundDownload(runId) {
     }, 15000);
   } catch (error) {
     console.error('[SAVER] offscreen error:', error);
-    report(runId, `Lỗi: ${String(error?.message || error)}`, 0, 0, true);
+    const cancelled = run.cancelled;
+    report(
+      cancelled ? 'Đã huỷ lượt tải.' : `Lỗi: ${String(error?.message || error)}`,
+      lastDone,
+      lastTotal,
+      true
+    );
     try {
       if (tempDirName) await opfsRoot.removeEntry(tempDirName, { recursive: true });
     } catch {
       /* ignore */
     }
+    // File zip dở cũng phải đi, nếu không lần sau sẽ ghi đè vào đúng tên đó
+    if (zipFileName) {
+      try {
+        await opfsRoot.removeEntry(zipFileName);
+      } catch {
+        /* ignore */
+      }
+    }
   } finally {
-    running = false;
+    clearInterval(heartbeat);
+    activeRun = null;
+    running = false; // LUÔN mở khoá để lần tải sau không bị từ chối
   }
 }
 
@@ -813,5 +1099,25 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     sendResponse({ success: true });
     return false;
   }
+
+  // Nút "Huỷ" ở popup: cắt mọi request đang treo rồi để nhóm worker tự thoát
+  if (request?.action === 'saver:abortRun') {
+    if (activeRun && !activeRun.cancelled) {
+      activeRun.cancelled = true;
+      try {
+        activeRun.controller.abort();
+      } catch {
+        /* ignore */
+      }
+    }
+    sendResponse({ success: true, wasRunning: !!activeRun });
+    return false;
+  }
+
+  if (request?.action === 'saver:pingOffscreen') {
+    sendResponse({ success: true, running, cancelled: !!activeRun?.cancelled });
+    return false;
+  }
+
   return false;
 });

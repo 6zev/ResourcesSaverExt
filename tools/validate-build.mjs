@@ -9,6 +9,13 @@
  *   5. Bundle DevTools panel chứa đúng API v3, KHÔNG còn API v2 đã bỏ
  *   6. Quy ước đặt tên: timestamp chỉ ở tên zip, không chèn vào tên file trong zip
  *   7. Header capture có đủ listener
+ *   8. Panel DevTools: mọi `page`/`icon` khai báo trong devtool.js phải tồn tại
+ *   9. Tuỳ chọn UI phải đi hết được popup -> background -> offscreen (bug đã từng
+ *      xảy ra: popup gửi keepAllVersions/extractSources/domScanned nhưng background
+ *      ghi lại hàng đợi bằng object mới nên nuốt mất 3 tuỳ chọn đó)
+ *  10. Chống treo khi tải: không được đọc body bằng res.arrayBuffer() thiếu timeout, phải
+ *      dùng lib/download.js, phải có nhịp tim + tự mở khoá + nút Huỷ
+ *  11. Popup: version lấy từ manifest, trạng thái tick sống ngoài DOM
  *
  * Chạy: node tools/validate-build.mjs   (exit code 1 nếu có lỗi)
  */
@@ -48,6 +55,14 @@ const distFiles = fs.readdirSync(DIST);
 const exists = (rel) => fs.existsSync(path.join(DIST, rel));
 const read = (rel) => fs.readFileSync(path.join(DIST, rel), 'utf8');
 
+/**
+ * Bỏ khối chú thích để kiểm tra "code thật".
+ * Cần thiết vì tài liệu trong file CỐ TÌNH nhắc lại đoạn code sai cũ
+ * (vd offscreen.js giải thích vì sao không còn dùng `res.arrayBuffer()`),
+ * nếu grep thô sẽ báo lỗi sai.
+ */
+const stripComments = (code) => code.replace(/\/\*[\s\S]*?\*\//g, '');
+
 /* ---------- 1. file bắt buộc ---------- */
 section('1. File bắt buộc');
 const REQUIRED = [
@@ -69,6 +84,7 @@ const REQUIRED = [
   'icon.png',
   'lib/fflate.umd.js',
   'lib/naming.js',
+  'lib/download.js',
   'lib/capture-report.js',
   'lib/sourcemap.js',
 ];
@@ -142,7 +158,18 @@ check('dùng capture ngầm (saver:getTabResources)', bundle.includes('saver:get
 check('quét DOM qua background (saver:scanDom)', bundle.includes('saver:scanDom'));
 check('giao tải cho background (saver:startDownload)', bundle.includes('saver:startDownload'));
 check('KHÔNG chèn timestamp vào tên file trong zip', !bundle.includes('injectTimestamp'));
-check('kích thước bundle hợp lý (>500KB)', bundle.length > 500_000, `${(bundle.length / 1024).toFixed(0)} KB`);
+// Trần trên là chốt hồi quy: bundle từng nặng 1.4 MB vì kéo cả prettier + @zip.js/zip.js
+// vào panel trong khi đường code v2 đó đã chết. Sau khi dọn còn ~230 KB.
+check(
+  'kích thước bundle trong khoảng mong đợi (>100KB, <800KB)',
+  bundle.length > 100_000 && bundle.length < 800_000,
+  `${(bundle.length / 1024).toFixed(0)} KB`
+);
+check(
+  'bundle KHÔNG còn kéo prettier/@zip.js (đường code v2 đã xoá)',
+  !bundle.includes('parser-babel') && !bundle.includes('BlobWriter'),
+  'chuỗi "prettier" đơn lẻ là từ package.json được nhúng vào bundle, không phải thư viện'
+);
 
 /* ---------- 6. quy ước đặt tên ---------- */
 section('6. Quy ước đặt tên');
@@ -166,7 +193,7 @@ check(
   'có hook blob ở MAIN world',
   background.includes('readBlobInPage') && background.includes('saver:readBlob')
 );
-check('offscreen xử lý blob riêng', offscreen.includes('resolveBlobContent'));
+check('offscreen xử lý blob riêng', offscreen.includes('attemptLocalFile'));
 check('có retry khi tải lỗi', offscreen.includes('MAX_RETRIES') && offscreen.includes('isRetryable'));
 check('có tái tạo mã nguồn từ sourcemap', offscreen.includes('extractSourcesFromMap'));
 check('khử trùng đường dẫn nguồn giữa các map', offscreen.includes('usedSourcePaths'));
@@ -180,6 +207,58 @@ check('dùng extraHeaders', background.includes('extraHeaders'));
 check('có API getResourceDetail', background.includes('saver:getResourceDetail'));
 check('có bật/tắt ghi nhận', background.includes('saver:setRecording'));
 check('có bộ lọc URL', background.includes('matchesFilter') && background.includes('saver:setUrlFilter'));
+
+/* ---------- 8. panel DevTools: page + icon phải tồn tại thật ----------
+ * Bug cũ: devtool.js trỏ tới 'legacy/2/devtool.app.html' (không hề tồn tại) và
+ * icon 'icon.gif' (chỉ có trong các thư mục legacy), nên panel v2 mở ra trắng trang. */
+section('8. Panel DevTools');
+const devtoolJs = read('devtool.js');
+const panelPages = [...devtoolJs.matchAll(/page:\s*'([^']+)'/g)].map((m) => m[1]);
+const panelIcons = [...devtoolJs.matchAll(/icon:\s*'([^']+)'/g)].map((m) => m[1]);
+check('devtool.js có khai báo panel', panelPages.length > 0, `${panelPages.length} panel`);
+for (const page of panelPages) check(`panel page tồn tại: ${page}`, exists(page));
+for (const icon of panelIcons) check(`panel icon tồn tại: ${icon}`, exists(icon));
+check('không trỏ tới panel v2 không tồn tại', !stripComments(devtoolJs).includes('legacy/2/'));
+
+/* ---------- 9. tuỳ chọn UI phải đi hết popup -> background -> offscreen ---------- */
+section('9. Tuỳ chọn UI -> hàng đợi -> offscreen');
+const popupJs = read('popup.js');
+const popupHtml = read('popup.html');
+const bgCode = stripComments(background);
+const offCode = stripComments(offscreen);
+const popupCode = stripComments(popupJs);
+for (const field of ['keepAllVersions', 'extractSources', 'domScanned', 'maxFileMB']) {
+  check(`popup gửi "${field}"`, popupCode.includes(field));
+  check(`background lưu "${field}" vào hàng đợi`, bgCode.includes(field));
+  check(`offscreen đọc "${field}"`, offCode.includes(field));
+}
+
+/* ---------- 10. chống treo khi tải ----------
+ * Bug cũ: fetchWithTimeout xoá timer ngay khi có header rồi `await res.arrayBuffer()`
+ * không còn giới hạn thời gian -> server ngừng gửi giữa body là tiến trình treo vĩnh
+ * viễn, và vì `running`/`currentRun` không được giải phóng nên tải lại luôn bị từ chối. */
+section('10. Chống treo khi tải');
+check('offscreen dùng fetchToSink', offCode.includes('fetchToSink'));
+check('offscreen KHÔNG đọc body bằng .arrayBuffer()', !/\.arrayBuffer\s*\(/.test(offCode));
+check('lib/download.js có stall timeout', read('lib/download.js').includes('stallTimeoutMs'));
+check('lib/download.js có AbortController', read('lib/download.js').includes('AbortController'));
+check('offscreen có nhịp tim', offCode.includes('HEARTBEAT_MS'));
+check('background tự mở khoá lượt tải chết', bgCode.includes('releaseStaleRun'));
+check('background lưu mốc nhịp tim', bgCode.includes('lastProgressAt'));
+check('offscreen xử lý huỷ', offCode.includes('saver:abortRun'));
+check('popup có nút Huỷ', popupCode.includes('saver:cancelDownload') && popupHtml.includes('btn-cancel'));
+check('vẫn giữ cầu nối blob', offCode.includes('attemptLocalFile') && bgCode.includes('saver:readBlob'));
+check(
+  'có test hồi quy cho server treo',
+  fs.existsSync(path.join(ROOT, 'tools/test-download.mjs'))
+);
+
+/* ---------- 11. popup ---------- */
+section('11. Popup');
+check('version lấy từ manifest', popupCode.includes('version-label') && popupCode.includes('getManifest'));
+check('HTML không hardcode version', !/id="version-label"[^>]*>\s*v?\d/.test(popupHtml));
+check('trạng thái tick sống ngoài DOM', popupCode.includes('selectedIds'));
+check('có tuỳ chọn giới hạn dung lượng', popupHtml.includes('sel-maxsize'));
 
 /* ---------- kết quả ---------- */
 section('Kết quả');
